@@ -79,7 +79,7 @@ multi-colour pass on a model never used for calibration (12 changes, −0.18%).
   `; estimated printing time` header in place with k2eta's numbers (klipper_estimator's own
   `post-process` for the simulated elapsed time at every M73, plus the hidden time passed by
   then). `k2eta.exe` (PyInstaller one-file, git-ignored, build:
-  `py -3.12 -m PyInstaller --onefile --name k2eta --distpath . k2eta.py` in `k2eta/`) must sit
+  `py -3.12 -m PyInstaller --onefile --name k2eta --distpath . k2eta.py` from the repo root) must sit
   in this folder next to `profile.json`, `k2.json`, `arcs.json` and `bin/`. Creality Print:
   process preset → Others → post-processing scripts, one line:
   `"D:\Projects\k2eta\k2eta.exe" post-process`. About 8 s per export. Also asks the slicer to rename the
@@ -110,7 +110,7 @@ multi-colour pass on a model never used for calibration (12 changes, −0.18%).
 
 ## How a pre-registered test goes
 
-1. User slices, exports the G-code to `k2eta/calibration/`, and gives the path. Do not let
+1. User slices, exports the G-code to `calibration/`, and gives the path. Do not let
    them send it to the printer yet.
 2. Run `py -3.12 k2eta.py predict <path>` and tell the user the number before the print.
 3. User starts `py -3.12 logger.py http://192.168.1.50:7125`, then sends the same slice

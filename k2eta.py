@@ -349,9 +349,10 @@ def post_process(path):
     changes = filament_changes(lines)
     # ponytail: the start and end sequences share base_hidden half and half; only their sum is measured.
     hidden, change_at, n_ret, k = profile["base_hidden"] / 2, 0, 0, 0
+    fallback = statistics.mean(profile["change_hidden"].values()) if profile["change_hidden"] else 0.0  # as hidden_time
     for i, line in enumerate(lines):
         if change_at < len(changes) and i > changes[change_at][1]:
-            hidden += profile["change_hidden"].get(str(changes[change_at][2]), 0.0)
+            hidden += profile["change_hidden"].get(str(changes[change_at][2]), fallback)
             change_at += 1
         if line.startswith(b"G1 E-"):
             n_ret += 1

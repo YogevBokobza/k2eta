@@ -214,7 +214,7 @@ function showPrediction(p) {
 }
 
 async function predict(request) {
-  $("go").disabled = true; $("go").textContent = t("working"); $("predictError").hidden = true;
+  $("go").disabled = true; $("go").textContent = t("working"); $("predictError").hidden = true; $("result").hidden = true;
   try { showPrediction(await request()); }
   catch (e) { $("predictError").textContent = e.message; $("predictError").hidden = false; }
   $("go").disabled = false; $("go").textContent = t("go");
@@ -263,14 +263,18 @@ async function loadFiles() {
     $("file").replaceChildren(...list.map(f => new Option(f.name, f.name)));
   } catch (e) { $("predictError").textContent = e.message; $("predictError").hidden = false; }
 }
+let livePolls = 0;
 async function pollLive() {
   clearTimeout(liveTimer);
+  const poll = ++livePolls;
   if (printer()) {
     if (!lastLive) $("liveMain").textContent = t("working");  // the first answer simulates the whole file
-    try { showLive(await api(`/api/live?printer=${printer()}`)); }
-    catch (e) { showLive({error: e.message}); }
+    let l;
+    try { l = await api(`/api/live?printer=${printer()}`); }
+    catch (e) { l = {error: e.message}; }
+    if (poll !== livePolls) return;  // a newer poll (Connect, refresh change) owns the page and the timer
+    showLive(l);
   }
-  clearTimeout(liveTimer);  // a second poll may have started while this one waited
   liveTimer = setTimeout(pollLive, refreshSeconds * 1000);
 }
 

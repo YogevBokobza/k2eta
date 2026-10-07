@@ -55,7 +55,7 @@ def analysed(printer, name):
     """G-code lines, line offsets and prediction of a file on the printer, cached until it changes."""
     base = moonraker(printer)
     meta = get_json(f"{base}/server/files/metadata?filename={urllib.parse.quote(name)}")
-    key = (base, name, meta["size"], meta["modified"])
+    key = (base, name, meta["size"], meta["modified"], k2eta.PROFILE.stat().st_mtime)
     with analysing:
         if key in cache:
             return cache[key]
@@ -102,8 +102,9 @@ def live(printer):
         line = bisect.bisect_right(a["offsets"], s["virtual_sdcard"]["file_position"]) - 1
         name, at, left = last_remaining.get(base, (None, 0, 0))
         if name != stats["filename"] or time.time() - at >= RESIMULATE:
+            at = time.time()
             left = k2eta.remaining(a["lines"], line, a["prediction"]["total"])
-            last_remaining[base] = (stats["filename"], time.time(), left)
+            last_remaining[base] = (stats["filename"], at, left)
         prev_state, resumed_at = resumed.get(base, (None, 0))
         if prev_state == "paused" and stats["state"] == "printing":
             resumed_at = time.time()
@@ -165,9 +166,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"error": f"{type(e).__name__}: {e}"}, status=502)
         self.reply(result)
 
-    def local(self):  # a page on another site can aim the browser at 127.0.0.1; its Host header gives it away
+    def local(self):  # a page on another site can aim the browser at 127.0.0.1: Host catches DNS rebinding, Sec-Fetch-Site a plain cross-site request
         port = self.server.server_port
-        return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+        return (self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+                and self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none"))
 
     def do_GET(self):
         if not self.local():
