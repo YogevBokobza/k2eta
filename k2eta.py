@@ -329,7 +329,8 @@ def post_process(path):
     has passed by that line. It only recognises known slicers, so the header line is made to
     look like OrcaSlicer's in the temporary copy.
     """
-    lines = path.read_bytes().split(b"\n")
+    data = path.read_bytes()
+    lines = data.split(b"\n")
     profile = json.loads(PROFILE.read_text())
     p = predict(lines, profile)
     expanded = [line for line in expand_arcs(lines) if not line.startswith(b"M73 C")]  # Creality's layer marker, not progress
@@ -365,7 +366,12 @@ def post_process(path):
         elif line.startswith(b"; estimated printing time (normal mode) = "):
             lines[i] = b"; estimated printing time (normal mode) = " + slicer_style.encode() + cr
     assert k == len(fractions), (k, len(fractions))
-    path.write_bytes(b"\n".join(lines))
+    new = b"\n".join(lines)
+    # Already k2eta's numbers (only Creality's task-id stamp changed, or a second watcher): do not
+    # touch the file. A write truncates it first, which breaks a send that is uploading it.
+    p["rewritten"] = new != data
+    if p["rewritten"]:
+        path.write_bytes(new)
     # The slicer names the file with its own {print_time} before scripts run. PrusaSlicer/Orca let a
     # script pick the final name by writing it to "<gcode>.output_name"; untested in Creality Print.
     final = os.environ.get("SLIC3R_PP_OUTPUT_NAME")
@@ -385,9 +391,12 @@ def watch(folder=None, interval=0.5):
     the slicer's temp folder and rewrites each new slice once it stops changing. Export still runs
     the script itself; post_process is idempotent, so a second pass changes nothing.
 
-    Race: "send" first replaces the task-id placeholder in that same file and uploads it at once,
-    so the rewrite must land between the slice finishing and the click. With a 0.5 s poll it takes
-    about 1.5 s; a slice that is sent faster than that reaches the printer with the slicer's M73.
+    Race: "send" first re-stamps the task-id line in that same file and uploads it at once, so the
+    rewrite must land between the slice finishing and the click. With a 0.5 s poll it takes about
+    1.5 s; a slice that is sent faster than that reaches the printer with the slicer's M73. The
+    re-stamp is a change too, but post_process leaves a file that already carries k2eta's numbers
+    untouched, so the upload is not truncated under the slicer. Before that, two watchers running
+    at once rewrote each other's output every 1.4 s for hours and hung every send.
     """
     folder = Path(folder or Path(tempfile.gettempdir()) / "crealityprint_model")
     print(f"k2eta: watching {folder} for new slices (Ctrl+C to stop)")
@@ -405,8 +414,9 @@ def watch(folder=None, interval=0.5):
                 continue
             try:
                 p = post_process(path)
-                print(f"{time.strftime('%H:%M:%S')} {path.parent.parent.name}: {hms(p['total'])}"
-                      + (f", pause at layer {', '.join(map(str, p['pauses']))}" if p["pauses"] else ""))
+                if p["rewritten"]:
+                    print(f"{time.strftime('%H:%M:%S')} {path.parent.parent.name}: {hms(p['total'])}"
+                          + (f", pause at layer {', '.join(map(str, p['pauses']))}" if p["pauses"] else ""))
             except PermissionError:  # the slicer still has it open: next round
                 continue
             except Exception as e:  # a slice without M73, or half written: report, try again next round
