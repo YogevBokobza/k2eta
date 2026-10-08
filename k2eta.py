@@ -329,8 +329,7 @@ def post_process(path):
     has passed by that line. It only recognises known slicers, so the header line is made to
     look like OrcaSlicer's in the temporary copy.
     """
-    data = path.read_bytes()
-    lines = data.split(b"\n")
+    lines = path.read_bytes().split(b"\n")
     profile = json.loads(PROFILE.read_text())
     p = predict(lines, profile)
     expanded = [line for line in expand_arcs(lines) if not line.startswith(b"M73 C")]  # Creality's layer marker, not progress
@@ -369,7 +368,7 @@ def post_process(path):
     new = b"\n".join(lines)
     # Already k2eta's numbers (only Creality's task-id stamp changed, or a second watcher): do not
     # touch the file. A write truncates it first, which breaks a send that is uploading it.
-    p["rewritten"] = new != data
+    p["rewritten"] = new != path.read_bytes()  # re-read: another watcher may have written it meanwhile
     if p["rewritten"]:
         path.write_bytes(new)
     # The slicer names the file with its own {print_time} before scripts run. PrusaSlicer/Orca let a
