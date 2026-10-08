@@ -1,4 +1,4 @@
-# k2eta status (updated 2026-10-05 20:30)
+# k2eta status (updated 2026-10-08 10:45)
 
 Read this first in a new session. k2eta predicts print time on the Creality K2 Plus + CFS
 from sliced G-code. Repo: https://github.com/YogevBokobza/k2eta (MIT), local checkout
@@ -53,6 +53,8 @@ rounds 36–66) holds the print-quality side of the same test prints.
 | 3-colour tower, 12 changes (slots A, C, D), new model | 2324 s | 2328.2 s | −0.18% (passed) |
 | Band box with a slicer `PAUSE` at layer 26, 2 min wait | 1655 s (pause excluded) | 1846.9 s total; 1660.8 s without the 186 s pause window | −0.35% (passed on the clean part) |
 | Band box, rectilinear, sent through `watch` (printer file carries k2eta's M73) | 1655 s | 1651.0 s | +0.24% (passed) |
+| Max volumetric speed test (speed ramps to the flow limit), sent through `watch`; slicer said 1895 s (−5.1%) | 1995 s | 1997.8 s | −0.14% (passed) |
+| Max volumetric speed test, second run, sent through `watch`; slicer said 794 s (−11.4%) | 895 s | 895.8 s | −0.09% (passed) |
 
 After the arc and retraction fixes, 16 single-colour prints from the printer's history
 that were never used for calibration: 14 within 2%, most within 1%. Outliers:
@@ -61,7 +63,7 @@ against Moonraker's `total_duration`, not pre-registered predictions.
 
 The third row is the first pre-registered test of the corrected model (arc expansion +
 per-retraction hidden time); the slicer's own estimate for that file was 7508 s (−2.8%).
-Since the fixes: six pre-registered single-colour passes (all within 0.4%) and one
+Since the fixes: eight pre-registered single-colour passes (all within 0.4%) and one
 multi-colour pass on a model never used for calibration (12 changes, −0.18%).
 
 ## Files
@@ -83,14 +85,18 @@ multi-colour pass on a model never used for calibration (12 changes, −0.18%).
   in this folder next to `profile.json`, `k2.json`, `arcs.json` and `bin/`. Creality Print:
   process preset → Others → post-processing scripts, one line:
   `"D:\Projects\k2eta\k2eta.exe" post-process`. About 8 s per export. Also asks the slicer to rename the
-  output with k2eta's time (`<gcode>.output_name`, the PrusaSlicer/Orca convention); whether
-  Creality Print honours it is untested.
+  output with k2eta's time (`<gcode>.output_name`, the PrusaSlicer/Orca convention). Creality
+  Print's source (master, 2026-09-24) honours it on Export (`BackgroundSlicingProcess::finalize_gcode`)
+  and on print-host uploads (`prepare_upload`, the "Fluidd" device type 1001); not yet tried in the GUI.
 - `predict` reports slicer pauses (`PAUSE`, `M600`) with their layer; the wait is not included.
 - `k2eta.py watch`: rewrites every slice Creality Print makes in its temp folder
   (`%TEMP%\crealityprint_model\*\*\Metadata\*.gcode`) as soon as it stops changing, because the
   slicer's "send to printer" uploads that file as sliced and never runs post-processing scripts
   (`SendToPrinter.cpp`, `handle_send_gcode` → `get_tmp_gcode_path()`). The file name on the
-  printer keeps the slicer's time; the content carries k2eta's `M73`.
+  printer keeps the slicer's time; the content carries k2eta's `M73`. That name is built in
+  `print_manage/App/SendToPrinter.cpp` as `<object>_<filament>_<slicer time>` from the slicer's
+  in-memory estimate (it ignores `filename_format`); the send dialog lets the user edit it.
+  Moonraker refuses to move a file that is printing ("File currently in use", 403).
 - `background.ps1 status|start|stop|enable|disable`: the watcher and the logger run at logon
   without a window (shortcuts to `pythonw.exe` in the user's Startup folder, created
   2026-10-07; `schtasks ONLOGON` needs admin and was not used). Output goes to `k2eta.log` and

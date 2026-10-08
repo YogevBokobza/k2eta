@@ -412,7 +412,7 @@ def watch(folder=None, interval=0.5):
             except Exception as e:  # a slice without M73, or half written: report, try again next round
                 print(f"{time.strftime('%H:%M:%S')} {path.name}: {e}")
                 continue
-            done[path] = stamp  # what we processed; a later change is a new stamp
+            done[path] = (path.stat().st_mtime_ns, path.stat().st_size)  # after our own write; a later change is a new stamp
             pending.pop(path, None)
         time.sleep(interval)
 
