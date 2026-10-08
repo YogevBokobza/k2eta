@@ -87,7 +87,11 @@ multi-colour pass on a model never used for calibration (12 changes, −0.18%).
   `"D:\Projects\k2eta\k2eta.exe" post-process`. About 8 s per export. Also asks the slicer to rename the
   output with k2eta's time (`<gcode>.output_name`, the PrusaSlicer/Orca convention). Creality
   Print's source (master, 2026-09-24) honours it on Export (`BackgroundSlicingProcess::finalize_gcode`)
-  and on print-host uploads (`prepare_upload`, the "Fluidd" device type 1001); not yet tried in the GUI.
+  and on print-host uploads (`prepare_upload`, the "Fluidd" device type 1001). Tried 2026-10-08 in
+  Creality Print 7.2.2: the printer added as Add Device → Other → Octo/Klipper
+  (`http://192.168.1.50:7125`, Moonraker's `octoprint_compat` answers) is saved in `deviceInfo.json`
+  but never appears in the WiFi device list, so it cannot become the current device and its
+  "Send print" path is unreachable. Export was not tried (the user does not export).
 - `predict` reports slicer pauses (`PAUSE`, `M600`) with their layer; the wait is not included.
 - `k2eta.py watch`: rewrites every slice Creality Print makes in its temp folder
   (`%TEMP%\crealityprint_model\*\*\Metadata\*.gcode`) as soon as it stops changing, because the
