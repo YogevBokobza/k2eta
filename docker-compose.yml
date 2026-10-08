@@ -1,0 +1,23 @@
+# k2eta on a Linux server: the web page on port 8125 and the logger, both run from this checkout.
+# logs/, profile.json, k2.json and bin/ stay in this folder, as on Windows.
+# Needs a .env next to this file:
+#   PRINTER=http://192.168.1.50:7125
+#   K2ETA_HOSTS=192.168.1.10:8125      # how browsers reach the server, comma-separated
+x-app: &app
+  image: python:3.12-slim
+  working_dir: /app
+  volumes: [".:/app"]
+  environment:
+    PYTHONUNBUFFERED: "1"
+    K2ETA_HOSTS: ${K2ETA_HOSTS:?set K2ETA_HOSTS in .env}
+  restart: unless-stopped
+
+services:
+  web:
+    <<: *app
+    command: python web.py 8125 --no-browser
+    ports: ["8125:8125"]
+
+  logger:
+    <<: *app
+    command: python logger.py ${PRINTER:?set PRINTER in .env}

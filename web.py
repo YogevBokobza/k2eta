@@ -1,10 +1,13 @@
 """Local web page for k2eta: predict a print, follow it live, see past accuracy.
 
 Usage: py -3.12 web.py [port=8125]   then open http://127.0.0.1:8125
-Read-only against the printer. Serves only this computer (binds 127.0.0.1).
+Read-only against the printer. Serves only this computer (binds 127.0.0.1), unless K2ETA_HOSTS
+lists the Host values other machines reach it by (e.g. 192.168.1.10:8125,nas.lan:8125): then it
+binds every interface and accepts those too. No login: keep it on the LAN.
 """
 import bisect
 import json
+import os
 import re
 import sys
 import threading
@@ -24,6 +27,7 @@ analysing = threading.Lock()  # the page asks for the live state and a predictio
 last_remaining = {}  # printer -> (file name, time computed, seconds left)
 resumed = {}  # printer -> (last state seen, time the print resumed)
 RESUME_OVERHEAD = 60  # s: after Resume the firmware reheats, purges and wipes before moving (measured 2026-10-07)
+HOSTS = [h.strip() for h in os.environ.get("K2ETA_HOSTS", "").split(",") if h.strip()]
 
 
 def moonraker(printer):
@@ -168,7 +172,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def local(self):  # a page on another site can aim the browser at 127.0.0.1: Host catches DNS rebinding, Sec-Fetch-Site a plain cross-site request
         port = self.server.server_port
-        return (self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+        return (self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}", *HOSTS)
                 and self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none"))
 
     def do_GET(self):
@@ -204,7 +208,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = next((int(a) for a in sys.argv[1:] if a.isdigit()), 8125)
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = ThreadingHTTPServer(("0.0.0.0" if HOSTS else "127.0.0.1", port), Handler)
     print(f"k2eta on http://127.0.0.1:{port}  (Ctrl+C to stop)")
     if "--no-browser" not in sys.argv:
         webbrowser.open(f"http://127.0.0.1:{port}")

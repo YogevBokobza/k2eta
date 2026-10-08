@@ -7,3 +7,4 @@ k2eta.exe
 *.log
 calibration/*.gcode
 calibration/calibration_filament.3mf
+.env

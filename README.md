@@ -71,6 +71,20 @@ That covers Export. For "send to printer" run the watcher (`k2eta.py watch`), or
 `background.ps1 enable` start the watcher and the logger at logon without a window
 (`status`, `start`, `stop`, `disable` likewise). Output goes to `k2eta.log` and `logger.log`.
 
+## Server (Docker)
+
+The page and the logger also run on a Linux server, from a checkout of this repo. Put a `.env`
+next to `docker-compose.yml`:
+
+```
+PRINTER=http://192.168.1.50:7125
+K2ETA_HOSTS=192.168.1.10:8125
+```
+
+`K2ETA_HOSTS` is how browsers reach the server (comma-separated). Then `docker compose up -d` and
+open http://192.168.1.10:8125. Calibrate with `docker compose run --rm web python k2eta.py calibrate`.
+The page has no login: keep it on the LAN.
+
 ## Tests
 
 ```powershell
