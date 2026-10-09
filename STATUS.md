@@ -1,4 +1,4 @@
-# k2eta status (updated 2026-10-08 10:45)
+# k2eta status (updated 2026-10-08 19:30)
 
 Read this first in a new session. k2eta predicts print time on the Creality K2 Plus + CFS
 from sliced G-code. Repo: https://github.com/YogevBokobza/k2eta (MIT), local checkout
@@ -101,6 +101,10 @@ multi-colour pass on a model never used for calibration (12 changes, −0.18%).
   `print_manage/App/SendToPrinter.cpp` as `<object>_<filament>_<slicer time>` from the slicer's
   in-memory estimate (it ignores `filename_format`); the send dialog lets the user edit it.
   Moonraker refuses to move a file that is printing ("File currently in use", 403).
+  The send re-stamps the `; creality_task_id` line in that file, and the watcher sees that as a
+  change. Since 2026-10-08 `post_process` writes only when its output differs from the file, so a
+  file that already carries k2eta's numbers is never rewritten (a write truncates the file first,
+  which hung the upload at "Uploading 100%").
 - `background.ps1 status|start|stop|enable|disable`: the watcher and the logger run at logon
   without a window (shortcuts to `pythonw.exe` in the user's Startup folder, created
   2026-10-07; `schtasks ONLOGON` needs admin and was not used). Output goes to `k2eta.log` and
@@ -165,5 +169,16 @@ multi-colour pass on a model never used for calibration (12 changes, −0.18%).
   ("The file does not contain any geometry data"); `write_stl` writes real normals.
 - A second agent session committed k2tune work onto the `k2eta` branch while it was checked
   out in this shared folder. Check `git branch --show-current` before committing.
+- 2026-10-08: two `watch` processes ran at once (two "watching" lines at once in `k2eta.log`).
+  Each one rewrote the slice, and the other one saw that as a new change. The result was a
+  rewrite every 1.4 s for hours (25,951 for the temperature tower). Sends of those slices hung
+  at "Uploading 100%" with the printer in standby; cancel and resend worked. One watcher alone
+  also rewrote the file about 1 s after each send's task-id stamp (the Benchy at 19:11). Fixed
+  by the write-only-if-different check above. With it, two watchers are harmless. The extra
+  watcher's origin is unknown: `background.ps1 status` lists the running ones.
+  Creality Print also changes the temp file about every 20 min while a project is open (14:48
+  Benchy, 15:10 to 18:51). The cause and the content of that change were not checked. If it
+  keeps k2eta's numbers, the watcher now writes nothing; if it restores the slicer's M73, the
+  watcher rewrites the file once.
 - `file_position` runs about 2 s ahead of the nozzle; `calibrate` corrects the timed
   filament-change windows for it (`lead`).
