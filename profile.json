@@ -1,12 +1,17 @@
 {
- "base_hidden": 79.7,
- "retraction_hidden": 0.0499,
- "change_hidden": {
-  "0": 61.0,
-  "1": 67.7,
-  "2": 58.6,
-  "3": 66.6
+ "base_hidden": 92.1,
+ "start_hidden": {
+  "BOX_GO_TO_EXTRUDE_POS BOX_NOZZLE_CLEAN M109 PURGE_CHECK PURGE_LIFT PURGE_LIFT_END START_PRINT": 102.5,
+  "BOX_GO_TO_EXTRUDE_POS BOX_NOZZLE_CLEAN M109 PURGE_CHECK PURGE_LIFT PURGE_LIFT_END START_PRINT_V2": 109.3,
+  "START_PRINT": 82.5
  },
- "prep": 180.8,
- "prints": 11
+ "retraction_hidden": 0.0334,
+ "change_hidden": {
+  "0": 61.3,
+  "1": 68.0,
+  "2": 58.8,
+  "3": 66.8
+ },
+ "prep": 159.2,
+ "prints": 39
 }

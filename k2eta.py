@@ -155,10 +155,19 @@ def expand_arcs(lines):
     return out
 
 
+def gcode_only(lines):
+    """Drop lines that are not G-code, a comment or blank.
+
+    A file on the printer once ended with the upload's multipart boundary
+    (Califlower, 2026-10-16). The firmware printed it, but klipper_estimator stops on such a line.
+    """
+    return [line for line in lines if line.lstrip()[:1] in (b"", b";") or line.lstrip()[:1].isalpha()]
+
+
 def simulate(lines):
     """Seconds klipper_estimator gives for these G-code lines."""
     with tempfile.NamedTemporaryFile(suffix=".gcode", delete=False) as f:
-        f.write(b"\n".join(expand_arcs(lines)))
+        f.write(b"\n".join(expand_arcs(gcode_only(lines))))
     try:
         out = run_estimator("--config_file", CONFIG, "estimate", "--format", "json", f.name).stdout
     finally:
@@ -198,6 +207,41 @@ def retractions(lines):
     return sum(1 for line in lines if line.startswith(b"G1 E-"))
 
 
+START_MACRO = re.compile(rb"^(START_PRINT\w*|PURGE_\w+|BOX_\w+|M109)\b")
+
+
+def start_signature(lines):
+    """Names of the firmware macros in the start sequence, which set its hidden time.
+
+    Creality Print 7.3.0 starts the nozzle at 140 °C and adds PURGE_CHECK, BOX_GO_TO_EXTRUDE_POS,
+    M109 S220, BOX_NOZZLE_CLEAN and PURGE_LIFT to the start (some presets also START_PRINT_V2);
+    measured 2026-10, that start hides about 25 s more than 7.2.2's plain START_PRINT.
+    """
+    layers = layer_lines(lines)
+    head = lines[:layers[0]] if layers else lines
+    return " ".join(sorted({m.group(1).decode() for line in head if (m := START_MACRO.match(line))}))
+
+
+def base_hidden(lines, profile):
+    """Hidden seconds of the start and end sequences: by start sequence, else the mean of all."""
+    return profile.get("start_hidden", {}).get(start_signature(lines), profile["base_hidden"])
+
+
+def read_rows(f):
+    """Rows of a logger.py log, without broken ones.
+
+    A row can be cut short: the temperature tower log (2026-10-08) has half a row at line 5634,
+    probably from two loggers writing the same file at once.
+    """
+    for line in f:
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
 def measure(log_path):
     """Where one logged print spent time the simulation does not have.
 
@@ -206,14 +250,23 @@ def measure(log_path):
     timed one by one, by the slot unloaded.
     """
     with open(log_path, encoding="utf-8") as f:
-        header, *rows = (json.loads(line) for line in f)
+        header, *rows = list(read_rows(f)) or [None]
+    if header is None:
+        return None  # empty log
     started = next((i for i, r in enumerate(rows) if r["state"] == "printing"), None)
     if started is None:
         return None  # cancelled before the file started
+    if rows[started]["total_duration"] > 30:
+        return None  # the logger started mid-print (3DBenchy 2026-10-08 19:44): no start to time from
     # Preparation: from the first heater target (the firmware starts heating) to the file starting.
-    heating = next((r for r in rows[:started] if r["nozzle_target"] > 0 or r["bed_target"] > 0), None)
+    # The printer clock restarts at a reboot; heater targets from before one belong to another session.
+    since = max((i + 1 for i in range(started) if rows[i + 1]["eventtime"] < rows[i]["eventtime"]), default=0)
+    heating = next((r for r in rows[since:started] if r["nozzle_target"] > 0 or r["bed_target"] > 0), None)
     prep = rows[started]["eventtime"] - heating["eventtime"] if heating else None
-    rows = rows[started:]
+    # The print ends at the first "complete"; rows after it can be a second logger's copy of the same
+    # print (temperature tower, 2026-10-08), with the clock going back.
+    ended = next((i for i in range(started, len(rows)) if rows[i]["state"] != "printing"), len(rows) - 1)
+    rows = rows[started:ended + 1]
     if rows[-1]["state"] != "complete" or any(r["state"] == "paused" or r["speed_factor"] != 1 for r in rows):
         return None  # cancelled, paused or sped up: not a clean measurement
     lines = (log_path.parent / header["gcode"]).read_bytes().split(b"\n")
@@ -226,8 +279,8 @@ def measure(log_path):
         return rows[min(bisect.bisect_left(positions, offsets[line_index]), len(rows) - 1)]["eventtime"]
 
     layers = layer_lines(lines)
-    if not layers:
-        return None  # another slicer, or a test file: nothing to split on
+    if len(layers) < 2:
+        return None  # another slicer, a test file or a one-layer print: no body to split off
     first, last = layers[0], layers[-1]
     sim_total, sim_first, sim_last = simulate(lines), simulate(lines[:first]), simulate(lines[:last])
     by_slot, changes_actual, changes_sim = {}, 0.0, 0.0
@@ -240,7 +293,7 @@ def measure(log_path):
     ends = (reached(first) - rows[0]["eventtime"] - sim_first) + (rows[-1]["eventtime"] - reached(last) - (sim_total - sim_last))
     body = (reached(last) - reached(first) - changes_actual) - (sim_last - sim_first - changes_sim)
     return {"by_slot": by_slot, "ends": ends, "body": body, "retractions": retractions(lines[first:last]),
-            "changes": sum(len(v) for v in by_slot.values()), "prep": prep}
+            "changes": sum(len(v) for v in by_slot.values()), "prep": prep, "start": start_signature(lines)}
 
 
 def calibrate():
@@ -248,7 +301,11 @@ def calibrate():
     for log_path in sorted((HERE / "logs").glob("*.jsonl")):
         if not log_path.with_suffix(".gcode").exists():
             continue
-        m = measure(log_path)
+        try:
+            m = measure(log_path)
+        except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError) as e:
+            print(f"{log_path.name}: skipped, could not be measured ({type(e).__name__})")
+            continue
         print(f"{log_path.name}: {'skipped, not a clean print' if m is None else 'ok'}")
         if m is not None:
             measured.append(m)
@@ -272,13 +329,18 @@ def calibrate():
         for slot, hidden in m["by_slot"].items():
             by_slot.setdefault(slot, []).extend(hidden)
     prep = [m["prep"] for m in measured if m["prep"] is not None]
+    by_start = {}
+    for m in measured:
+        by_start.setdefault(m["start"], []).append(m["ends"])
     profile = {
-        "base_hidden": round(statistics.mean(m["ends"] for m in measured), 1),
+        "base_hidden": round(statistics.mean(m["ends"] for m in measured), 1),  # a start sequence not seen yet
+        "start_hidden": {start: round(statistics.mean(v), 1) for start, v in sorted(by_start.items())},
         "retraction_hidden": round(per_retraction, 4),
         "change_hidden": {str(slot): round(statistics.mean(v) + lead, 1) for slot, v in sorted(by_slot.items())},
-        # ponytail: plain mean. Preparation depends on how cold the bed and nozzle start; model it
-        # on start temperature once there are logs from both cold and hot starts.
-        "prep": round(statistics.mean(prep), 1) if prep else None,
+        # ponytail: median, so a printer left heating for half an hour does not move it. Preparation
+        # depends on how cold the bed and nozzle start; model it on start temperature once there are
+        # enough logs from both cold and hot starts.
+        "prep": round(statistics.median(prep), 1) if prep else None,
         "prints": len(measured),
     }
     PROFILE.write_text(json.dumps(profile, indent=1) + "\n")
@@ -304,11 +366,12 @@ def predict(lines, profile=None):
     profile = profile or json.loads(PROFILE.read_text())
     changes, change_time, retraction_time = hidden_time(lines, profile)
     sim = simulate(lines)
-    total = sim + change_time + retraction_time + profile["base_hidden"]
+    base = base_hidden(lines, profile)
+    total = sim + change_time + retraction_time + base
     layers = layer_lines(lines)
     return {"total": total, "from_first_layer": total - (simulate(lines[:layers[0]]) if layers else 0.0),
             "motion": sim + retraction_time, "changes": changes, "change_hidden": change_time,
-            "base_hidden": profile["base_hidden"], "prep": profile.get("prep"),
+            "base_hidden": base, "prep": profile.get("prep"),
             "pauses": [bisect.bisect_right(layers, i) for i in pauses(lines)]}  # 1-based layer of each pause
 
 
@@ -332,8 +395,14 @@ def post_process(path):
     lines = path.read_bytes().split(b"\n")
     profile = json.loads(PROFILE.read_text())
     p = predict(lines, profile)
-    expanded = [line for line in expand_arcs(lines) if not line.startswith(b"M73 C")]  # Creality's layer marker, not progress
-    expanded[1] = b"; generated by OrcaSlicer 2.3.0 on 2000-01-01 at 00:00:00"
+    expanded = [line for line in expand_arcs(gcode_only(lines)) if not line.startswith(b"M73 C")]  # Creality's layer marker, not progress
+    orca = b"; generated by OrcaSlicer 2.3.0 on 2000-01-01 at 00:00:00"
+    # Replace the slicer's own header line, never a move: gcode_only may have shifted the indexes.
+    header = next((i for i, line in enumerate(expanded[:20]) if line.startswith(b"; generated by")), None)
+    if header is None:
+        expanded.insert(0, orca)
+    else:
+        expanded[header] = orca
     with tempfile.NamedTemporaryFile(suffix=".gcode", delete=False) as f:
         f.write(b"\n".join(expanded))
     try:
@@ -348,7 +417,7 @@ def post_process(path):
     slicer_style = (f"{h}h " if h else "") + f"{m}m {s}s"  # the slicer writes "25m 48s", "2h 5m 8s"
     changes = filament_changes(lines)
     # ponytail: the start and end sequences share base_hidden half and half; only their sum is measured.
-    hidden, change_at, n_ret, k = profile["base_hidden"] / 2, 0, 0, 0
+    hidden, change_at, n_ret, k = p["base_hidden"] / 2, 0, 0, 0
     fallback = statistics.mean(profile["change_hidden"].values()) if profile["change_hidden"] else 0.0  # as hidden_time
     for i, line in enumerate(lines):
         if change_at < len(changes) and i > changes[change_at][1]:

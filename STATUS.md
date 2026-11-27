@@ -1,4 +1,4 @@
-# k2eta status (updated 2026-10-08 19:30)
+# k2eta status (updated 2026-11-24)
 
 Read this first in a new session. k2eta predicts print time on the Creality K2 Plus + CFS
 from sliced G-code. Repo: https://github.com/YogevBokobza/k2eta (MIT), local checkout
@@ -31,12 +31,19 @@ rounds 36–66) holds the print-quality side of the same test prints.
   `expand_arcs()` in `k2eta.py` replays the firmware's `planArc` arithmetic before
   simulating. Settings are read from the printer into `arcs.json`.
 - **Hidden time** (firmware-side, not in the G-code), all measured from logs:
-  - start and end sequences: `base_hidden`, about 84 s (about 40 s start, 44 s end);
-  - `retraction_hidden`: about 0.05 s per `G1 E-` line. Empirical; the physical cause is
-    not known;
+  - start and end sequences: `start_hidden`, keyed by the firmware macros in the start
+    sequence (`start_signature()`: `START_PRINT*`, `PURGE_*`, `BOX_*`, `M109`). Creality Print
+    7.2.2's plain `START_PRINT`: about 83 s. Creality Print 7.3.0 (used since 2026-10-10)
+    starts the nozzle at 140 °C and adds `PURGE_CHECK`, `BOX_GO_TO_EXTRUDE_POS`, `M109 S220`,
+    `BOX_NOZZLE_CLEAN` and `PURGE_LIFT`: about 103 s with `START_PRINT`, 109 s with
+    `START_PRINT_V2`. A start sequence never logged uses `base_hidden`, the mean of all prints;
+  - `retraction_hidden`: about 0.033 s per `G1 E-` line (0.05 on the first 11 prints). Empirical;
+    the physical cause is not known, and the line count is only a proxy: the band box went from
+    117 to 234 such lines on 2026-10-09 (same model, new slice) while its body hidden time stayed
+    at about 7 s. Z-hops, wipes and layer count fit worse (leave-one-out, 2026-11-24);
   - CFS cut, retract and load (`M8200`): 58–68 s per change, keyed by the slot being
     **unloaded** (not the one loaded).
-- Current values are in `profile.json` (11 prints).
+- Current values are in `profile.json` (39 prints, recalibrated 2026-11-24).
 
 ## Evidence so far
 
@@ -60,6 +67,16 @@ After the arc and retraction fixes, 16 single-colour prints from the printer's h
 that were never used for calibration: 14 within 2%, most within 1%. Outliers:
 `Cube_PLA_8m50s` −2.5%, `Cube_PLA_28m19s` −4.8% (unexplained). These are hindsight checks
 against Moonraker's `total_duration`, not pre-registered predictions.
+
+Recalibration 2026-11-24 on 39 clean logs (2026-10-05 to 10-16), leave-one-out (each print
+predicted from a profile fitted without it; hindsight, not pre-registered):
+
+| Model | Within 2% | Within 1% | Median error | Outside 2% |
+|---|---|---|---|---|
+| One `base_hidden` for all files | 38/39 | 32 | 0.56% | retraction tower −3.0% |
+| `start_hidden` by start sequence (current) | 36/39 | 34 | 0.28% | the three PA patterns, −3% (gap 7) |
+
+The 11-print profile from 2026-10-08, checked on the 24 later prints, had 17/24 within 2%.
 
 The third row is the first pre-registered test of the corrected model (arc expansion +
 per-retraction hidden time); the slicer's own estimate for that file was 7508 s (−2.8%).
@@ -149,17 +166,26 @@ multi-colour pass on a model never used for calibration (12 changes, −0.18%).
    parks, wipes and drops the nozzle to 140 °C (about 10 s to the `paused` state), and after
    Resume reheats to 220, purges and wipes (about 60 s until motion restarts). `print_duration`
    freezes while paused, `total_duration` runs on. So a pause costs the wait plus about 70 s;
-   `predict` reports the pause layer and excludes it; `calibrate` skips paused logs. Not yet in
-   the live ETA (web.py): freeze the remaining time while paused and add ~60 s on resume.
-3. Preparation time is a plain mean (about 160 s from a warm bed, about 300 s cold); model
-   it on start temperatures once there are more logs.
+   `predict` reports the pause layer and excludes it; `calibrate` skips paused logs. The live
+   ETA in `web.py` handles it too (see Files).
+3. Preparation time is the median of the logs (159 s; about 160 s from a warm bed, about
+   300 s cold, and one print waited 31 min heated); model it on start temperatures once there
+   are more logs.
 4. Roughly every third filament change takes about 7 s longer; cause unknown, it is the
    remaining spread per change.
 5. Web page: sliced 3MF input, thumbnail for dropped files, a "could run until" range for
    CFS retries, starting the logger from the page. The English page, file drop and mobile
    layout were not tested in a browser.
 6. Only PLA and only Windows were exercised.
-7. Slicer values measured for this printer: `machine_load_filament_time` +
+7. Orca's pressure-advance patterns (`pa_wide`, `pa_fine`, `pa_fine2`, 4 layers) come out about
+   3% short with `start_hidden`: the whole pattern sits after the last `;LAYER_CHANGE`, so its
+   many `SET_PRESSURE_ADVANCE` lines land in "start and end" time. Test prints, not a priority.
+8. `cube_35` (one layer, 2026-10-12, first print after a printer reboot): total minus
+   print_duration was 193 s instead of about 80; the model was 16% short. Unexplained. `measure`
+   skips one-layer prints, as they have no body to split off.
+9. `k2eta.exe` was not rebuilt after the 2026-11-24 changes (`start_hidden`, `gcode_only`); the
+   watcher runs `k2eta.py`, so only the slicer post-processing path uses the old code.
+10. Slicer values measured for this printer: `machine_load_filament_time` +
    `machine_unload_filament_time` = 64 s in total (default 54). The split is not measurable
    from the logs; 31 + 33 keeps Creality's ratio.
 
@@ -180,5 +206,16 @@ multi-colour pass on a model never used for calibration (12 changes, −0.18%).
   Benchy, 15:10 to 18:51). The cause and the content of that change were not checked. If it
   keeps k2eta's numbers, the watcher now writes nothing; if it restores the slicer's M73, the
   watcher rewrites the file once.
+- Logs that `measure` must not trust, all found 2026-11-24 and now handled in code:
+  a log that starts mid-print (3DBenchy 2026-10-08 19:44, first row already 1690 s in; it
+  pulled `retraction_hidden` to zero); a printer reboot, where the clock restarts and heater
+  targets from before it gave a negative preparation time (`cube_35`, Califlower 12:39); and
+  a log with a second logger's copy of the print appended after `complete`, plus half a row
+  (temperature tower 2026-10-08).
+- The Califlower file uploaded 2026-10-16 12:39 ends with the upload's multipart boundary
+  (`--------------------------83db418c1e8bda68--`). The firmware printed it; klipper_estimator
+  stopped on that line, which broke `predict` for the file and `calibrate` as a whole.
+  `gcode_only()` now drops lines that are not G-code before simulating. The cause on the
+  upload side was not checked.
 - `file_position` runs about 2 s ahead of the nozzle; `calibrate` corrects the timed
   filament-change windows for it (`lead`).
