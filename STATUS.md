@@ -62,6 +62,7 @@ rounds 36–66) holds the print-quality side of the same test prints.
 | Band box, rectilinear, sent through `watch` (printer file carries k2eta's M73) | 1655 s | 1651.0 s | +0.24% (passed) |
 | Max volumetric speed test (speed ramps to the flow limit), sent through `watch`; slicer said 1895 s (−5.1%) | 1995 s | 1997.8 s | −0.14% (passed) |
 | Max volumetric speed test, second run, sent through `watch`; slicer said 794 s (−11.4%) | 895 s | 895.8 s | −0.09% (passed) |
+| Temperature tower 230–200 °C, Creality Print 7.3.3 (first file from that version), `START_PRINT_V2`, slot B, sent through `watch`; first test of the 2026-11-24 profile; slicer said 4431 s (−4.3%) | 4642 s | 4629.5 s | +0.27% (passed) |
 
 After the arc and retraction fixes, 16 single-colour prints from the printer's history
 that were never used for calibration: 14 within 2%, most within 1%. Outliers:
