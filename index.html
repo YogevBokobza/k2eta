@@ -50,6 +50,9 @@
   .with-thumb { display: flex; gap: 16px; align-items: center; }
   .with-thumb > div { flex: 1; min-width: 0; }
   [hidden] { display: none !important; }
+  footer { text-align: center; font-size: 13px; }
+  footer a { color: var(--dim); }
+  .found { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
 </style>
 </head>
 <body>
@@ -61,10 +64,17 @@
     <form id="connect" class="row">
       <input id="printer" placeholder="192.168.1.50" size="16" dir="ltr">
       <button class="primary" data-t="connect"></button>
+      <button type="button" id="find" data-t="find"></button>
     </form>
     <select id="refresh" aria-label="Refresh"></select>
     <button id="lang" aria-label="Language"></button>
   </header>
+
+  <section class="card" id="setup" hidden>
+    <h2 data-t="setupTitle"></h2>
+    <div data-t="setupText"></div>
+    <div class="found" id="found"></div>
+  </section>
 
   <section class="card" id="liveCard">
     <h2 data-t="now"></h2>
@@ -119,6 +129,7 @@
     </table>
     <div class="dim" id="historyEmpty" data-t="historyEmpty" hidden></div>
   </section>
+  <footer class="dim"><a href="https://github.com/YogevBokobza/k2eta" target="_blank" rel="noopener">k2eta</a> <span id="version" dir="ltr"></span></footer>
 </main>
 
 <script>
@@ -127,23 +138,31 @@ const T = {
     printer: "Printer IP", connect: "Connect", refreshLive: "Live", refreshEvery: "Every {n} s", now: "Right now", predict: "Predict a print", go: "Predict", drop: "or drop a G-code file here",
     duration: "Print time", finishNow: "Done at, if started now", firstLayer: "First layer to end", changes: "Filament changes",
     slicer: "Slicer says", history: "Accuracy so far", hPrint: "Print", hActual: "Actual", hPredicted: "k2eta", hError: "k2eta error",
-    hSlicer: "Slicer error", historyEmpty: "No logged prints yet. Run logger.py during a print.", finish: "Done at",
+    hSlicer: "Slicer error", historyEmpty: "No logged prints yet. k2eta records every print from now on and compares it with the prediction.", finish: "Done at",
     remaining: "Remaining", layer: "Layer", motion: "Motion", cfs: "CFS changes", base: "Start and end", prep: "Heating and levelling",
     standby: "Idle", preparing: "Heating and levelling", printing: "Printing", paused: "Paused", complete: "Finished",
     pausedNote: "waiting for you; the remaining time includes about a minute to restart", pauseAhead: "pause at layer {n} ahead, that wait is not included",
     cancelled: "Cancelled", error: "Error", noPrinter: "Enter the printer IP", working: "Simulating…", of: "of", none: "none",
-    today: "today", tomorrow: "tomorrow", unknown: "not in file"
+    today: "today", tomorrow: "tomorrow", unknown: "not in file",
+    find: "Find", searching: "Searching…", setupTitle: "Choose your printer",
+    setupText: "k2eta reads the printer over the network and never changes anything on it. Find it, or type its IP address above (printer screen: Settings → Network).",
+    foundNone: "No printer found on this network. Type its IP address above.", use: "Use {name}",
+    disturbed: "paused or speed changed during the print, so the actual time includes that"
   },
   he: {
     printer: "כתובת המדפסת", connect: "התחבר", refreshLive: "רענון מיידי", refreshEvery: "רענון כל {n} שניות", now: "עכשיו", predict: "חיזוי הדפסה", go: "חשב", drop: "או גרור לכאן קובץ G-code",
     duration: "זמן הדפסה", finishNow: "סיום, אם מתחילים עכשיו", firstLayer: "מהשכבה הראשונה עד הסוף", changes: "החלפות פילמנט",
     slicer: "הערכת הסלייסר", history: "דיוק עד כה", hPrint: "הדפסה", hActual: "בפועל", hPredicted: "k2eta", hError: "טעות k2eta",
-    hSlicer: "טעות הסלייסר", historyEmpty: "אין עדיין הדפסות מתועדות. הרץ את logger.py בזמן הדפסה.", finish: "סיום",
+    hSlicer: "טעות הסלייסר", historyEmpty: "אין עדיין הדפסות מתועדות. מעכשיו k2eta מתעד כל הדפסה ומשווה אותה לחיזוי.", finish: "סיום",
     remaining: "נותר", layer: "שכבה", motion: "תנועה", cfs: "החלפות CFS", base: "התחלה וסיום", prep: "חימום ופילוס",
     standby: "במנוחה", preparing: "חימום ופילוס", printing: "מדפיס", paused: "מושהה", complete: "הסתיים",
     pausedNote: "מחכה לך; הזמן שנותר כולל כדקה לחזרה להדפסה", pauseAhead: "עצירה בשכבה {n} בהמשך, ההמתנה לא כלולה",
     cancelled: "בוטל", error: "שגיאה", noPrinter: "הזן את כתובת המדפסת", working: "מחשב…", of: "מתוך", none: "אין",
-    today: "היום", tomorrow: "מחר", unknown: "לא בקובץ"
+    today: "היום", tomorrow: "מחר", unknown: "לא בקובץ",
+    find: "חפש", searching: "מחפש…", setupTitle: "בחירת המדפסת",
+    setupText: "k2eta קורא את המדפסת דרך הרשת ולא משנה בה דבר. חפש אותה, או הקלד למעלה את כתובת ה-IP שלה (במסך המדפסת: הגדרות ← רשת).",
+    foundNone: "לא נמצאה מדפסת ברשת הזו. הקלד למעלה את כתובת ה-IP שלה.", use: "השתמש ב-{name}",
+    disturbed: "ההדפסה הושהתה או שהמהירות שונתה, אז הזמן בפועל כולל את זה"
   }
 };
 const $ = id => document.getElementById(id);
@@ -247,11 +266,12 @@ function showHistory(rows) {
   $("historyRows").replaceChildren(...rows.map(r => {
     const tr = document.createElement("tr");
     const cell = (text, cls) => { const td = document.createElement("td"); td.textContent = text; if (cls) td.className = cls; tr.append(td); };
-    const judged = v => Math.abs(v - r.actual) / r.actual <= 0.02 ? "good" : "bad";
+    const judged = v => r.disturbed ? "dim" : Math.abs(v - r.actual) / r.actual <= 0.02 ? "good" : "bad";
     cell(r.name, "name"); cell(hms(r.actual)); cell(hms(r.predicted));
     cell(pct(r.predicted, r.actual), judged(r.predicted));
     cell(r.slicer ? pct(r.slicer, r.actual) : "", r.slicer ? judged(r.slicer) : "");
-    tr.firstChild.dir = "ltr"; tr.firstChild.title = r.name;
+    tr.firstChild.dir = "ltr"; tr.firstChild.title = r.disturbed ? `${r.name}: ${t("disturbed")}` : r.name;
+    if (r.disturbed) tr.firstChild.textContent += " ⏸";
     return tr;
   }));
 }
@@ -278,12 +298,31 @@ async function pollLive() {
   liveTimer = setTimeout(pollLive, refreshSeconds * 1000);
 }
 
-$("printer").value = localStorage.printer || "";
-$("connect").addEventListener("submit", e => {
-  e.preventDefault();
-  localStorage.printer = $("printer").value.trim();
+async function choosePrinter(address) {
+  $("printer").value = address;
+  // The app's logger and slice watcher use the printer chosen here.
+  await api("/api/settings", {method: "POST", body: JSON.stringify({printer: address})}).catch(() => {});
+  $("setup").hidden = !!address;
   loadFiles(); pollLive();
-});
+}
+async function findPrinters() {
+  $("find").disabled = true; $("find").textContent = t("searching"); $("setup").hidden = false;
+  $("found").replaceChildren();
+  try {
+    const found = await api("/api/discover");
+    if (found.length === 1 && !printer()) return choosePrinter(found[0].address);
+    $("found").replaceChildren(...(found.length ? found.map(p => {
+      const b = document.createElement("button");
+      b.className = "primary"; b.dir = "ltr";
+      b.textContent = t("use").replace("{name}", p.name === p.address ? p.address : `${p.name} (${p.address})`);
+      b.addEventListener("click", () => choosePrinter(p.address));
+      return b;
+    }) : [t("foundNone")]));
+  } catch (e) { $("found").textContent = e.message; }
+  finally { $("find").disabled = false; $("find").textContent = t("find"); }
+}
+$("connect").addEventListener("submit", e => { e.preventDefault(); choosePrinter($("printer").value.trim()); });
+$("find").addEventListener("click", findPrinters);
 $("refresh").addEventListener("change", () => { refreshSeconds = localStorage.refresh = Number($("refresh").value); pollLive(); });
 $("lang").addEventListener("click", () => { lang = localStorage.lang = lang === "he" ? "en" : "he"; applyLanguage(); });
 $("go").addEventListener("click", () => predict(() => api(`/api/predict?printer=${printer()}&file=${encodeURIComponent($("file").value)}`)));
@@ -297,8 +336,13 @@ drop.addEventListener("drop", e => {
 });
 
 applyLanguage();
-loadFiles();
-pollLive();
+api("/api/settings").then(s => {
+  $("version").textContent = s.version;
+  $("printer").value = s.printer || localStorage.printer || "";
+  if (!s.printer && $("printer").value) choosePrinter($("printer").value);  // chosen before settings were kept by the app
+  else if (!printer()) findPrinters();
+  else { loadFiles(); pollLive(); }
+}).catch(() => { $("printer").value = localStorage.printer || ""; loadFiles(); pollLive(); });
 api("/api/history").then(showHistory).catch(() => showHistory([]));
 </script>
 </body>

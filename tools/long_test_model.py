@@ -7,7 +7,7 @@ Top:    a grid of small pillars (short layers full of travel and retraction).
 The logger times every layer, so comparing each section against the simulation shows which
 kind of motion the simulation gets wrong on long prints.
 
-Usage: py -3.12 long_test_model.py [section_height_mm=12]
+Usage: py -3.12 tools/long_test_model.py [section_height_mm=12]
 """
 import math
 import sys
@@ -46,7 +46,7 @@ def main(height=12.0):
     for ix in range(3):
         for iy in range(3):
             triangles += prism(square(c + (ix - 1) * 16, c + (iy - 1) * 16, 8), 2 * height - OVERLAP, 3 * height)
-    out = Path(__file__).parent / "calibration" / "long_test.stl"
+    out = Path(__file__).resolve().parent.parent / "calibration" / "long_test.stl"
     write_stl(out, triangles)
     print(f"{len(triangles)} triangles, {SIZE:g} x {SIZE:g} x {3 * height:g} mm in {out}")
 

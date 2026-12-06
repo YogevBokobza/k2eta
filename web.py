@@ -1,14 +1,18 @@
 """Local web page for k2eta: predict a print, follow it live, see past accuracy.
 
-Usage: py -3.12 web.py [port=8125]   then open http://127.0.0.1:8125
+The k2eta app serves it in the background; on its own:
+    py -3.12 web.py [port=8125] [--no-browser]   then open http://127.0.0.1:8125
 Read-only against the printer. Serves only this computer (binds 127.0.0.1), unless K2ETA_HOSTS
 lists the Host values other machines reach it by (e.g. 192.168.1.10:8125,nas.lan:8125): then it
 binds every interface and accepts those too. No login: keep it on the LAN.
 """
 import bisect
+import concurrent.futures
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -20,7 +24,6 @@ from pathlib import Path
 
 import k2eta
 
-HERE = Path(__file__).parent
 cache = {}  # (printer, file name, size, modified) -> G-code lines and its prediction
 RESIMULATE = 10  # seconds between simulations of the running print; in between the page counts down
 analysing = threading.Lock()  # the page asks for the live state and a prediction at once: simulate once
@@ -30,14 +33,7 @@ RESUME_OVERHEAD = 60  # s: after Resume the firmware reheats, purges and wipes b
 HOSTS = [h.strip() for h in os.environ.get("K2ETA_HOSTS", "").split(",") if h.strip()]
 
 
-def moonraker(printer):
-    """Moonraker base URL from what the user typed: an IP, a host, or a full URL."""
-    url = printer.strip().rstrip("/")
-    if not re.match(r"^https?://", url):
-        url = "http://" + url
-    if not re.search(r":\d+$", url):
-        url += ":7125"
-    return url
+moonraker = k2eta.moonraker
 
 
 def get_json(url):
@@ -45,8 +41,18 @@ def get_json(url):
         return json.loads(r.read())["result"]
 
 
-def slicer_estimate(lines):
-    """Seconds the slicer wrote in the G-code, or None."""
+UNITS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
+def slicer_estimate(lines, name=None):
+    """Seconds the slicer estimated, or None.
+
+    Creality Print's "send" names the file <object>_<filament>_<slicer time>.gcode. That name keeps
+    the slicer's own time after the watcher rewrote the header with k2eta's, so it comes first.
+    """
+    m = re.search(r"_((?:\d+d)?(?:\d+h)?(?:\d+m)?\d+s)\.gcode$", name or "")
+    if m:
+        return sum(int(n) * UNITS[u] for n, u in re.findall(r"(\d+)([dhms])", m.group(1)))
     for line in lines[:400] + lines[-4000:]:
         m = re.match(rb"; estimated printing time \(normal mode\) = (.*)", line)
         if m:
@@ -63,10 +69,9 @@ def analysed(printer, name):
     with analysing:
         if key in cache:
             return cache[key]
-        if not k2eta.CONFIG.exists():
-            k2eta.fetch_config(base)
+        k2eta.ensure_config(printer)
         with urllib.request.urlopen(f"{base}/server/files/gcodes/{urllib.parse.quote(name)}", timeout=120) as r:
-            cache[key] = analyse(r.read())
+            cache[key] = analyse(r.read(), name)
         # The slicer embeds preview images; Moonraker extracts them next to the G-code.
         thumbs = meta.get("thumbnails") or []
         if thumbs:
@@ -76,12 +81,12 @@ def analysed(printer, name):
     return cache[key]
 
 
-def analyse(gcode):
+def analyse(gcode, name=None):
     lines = gcode.split(b"\n")
     offsets = [0]
     for line in lines[:-1]:
         offsets.append(offsets[-1] + len(line) + 1)
-    return {"lines": lines, "offsets": offsets, "slicer": slicer_estimate(lines),
+    return {"lines": lines, "offsets": offsets, "slicer": slicer_estimate(lines, name),
             "layers": [i for i, line in enumerate(lines) if line.startswith(b";LAYER_CHANGE")],
             "prediction": k2eta.predict(lines)}
 
@@ -131,7 +136,7 @@ def history():
     """Predicted (with today's profile) against actual, for every logged print that completed."""
     rows = []
     profile_key = k2eta.PROFILE.stat().st_mtime
-    for log in sorted((HERE / "logs").glob("*.jsonl"), reverse=True):
+    for log in sorted((k2eta.DATA / "logs").glob("*.jsonl"), reverse=True):
         gcode = log.with_suffix(".gcode")
         lines = log.read_text(encoding="utf-8").splitlines()
         try:
@@ -142,12 +147,49 @@ def history():
             continue
         key = (log.name, profile_key)
         if key not in cache:
-            a = analyse(gcode.read_bytes())
+            try:
+                a = analyse(gcode.read_bytes(), header["filename"])
+            except Exception as e:  # one unreadable file must not empty the table
+                print(f"history: {log.name}: {e}")
+                continue
             cache[key] = {"prediction": a["prediction"], "slicer": a["slicer"]}  # not the G-code lines
         a = cache[key]
-        rows.append({"name": header["filename"], "ended": last["t"], "actual": last["total_duration"],
+        text = "\n".join(lines)  # a pause or a speed change puts time in "actual" that no file shows
+        disturbed = '"state": "paused"' in text or re.search(r'"speed_factor": (?!1\.0[,}])', text) is not None
+        rows.append({"name": header["filename"], "ended": last["t"], "actual": last["total_duration"], "disturbed": disturbed,
                      "predicted": a["prediction"]["total"], "slicer": a["slicer"]})
     return rows
+
+
+def local_networks():
+    """The /24 networks this computer is on (private addresses only)."""
+    addresses = set()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))  # picks the interface of the default route; sends nothing
+            addresses.add(s.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        addresses.update(a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET))
+    except OSError:
+        pass
+    return {ipaddress.ip_network(f"{a}/24", strict=False) for a in addresses
+            if ipaddress.ip_address(a).is_private and not ipaddress.ip_address(a).is_loopback}
+
+
+def discover():
+    """Moonraker printers on the local networks: [{"address", "name"}]. Takes a few seconds."""
+    def probe(host):
+        try:
+            with urllib.request.urlopen(f"http://{host}:7125/printer/info", timeout=0.8) as r:
+                info = json.loads(r.read())["result"]
+            return {"address": str(host), "name": info.get("hostname") or str(host)}
+        except Exception:
+            return None
+    hosts = [h for net in local_networks() for h in net.hosts()]
+    with concurrent.futures.ThreadPoolExecutor(64) as pool:
+        return [p for p in pool.map(probe, hosts) if p]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -181,7 +223,11 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
         if url.path == "/":
-            self.reply((HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
+            self.reply((k2eta.RESOURCES / "index.html").read_bytes(), "text/html; charset=utf-8")
+        elif url.path == "/api/settings":
+            self.reply({"printer": k2eta.load_settings().get("printer", ""), "version": k2eta.__version__})
+        elif url.path == "/api/discover":
+            self.handle_api(discover)
         elif url.path == "/api/files":
             self.handle_api(lambda: files(q["printer"]))
         elif url.path == "/api/predict":
@@ -194,9 +240,12 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply({"error": "not found"}, status=404)
 
-    def do_POST(self):  # a G-code file dropped on the page
+    def do_POST(self):  # a G-code file dropped on the page, or the printer chosen
         if not self.local():
             return self.reply({"error": "forbidden"}, status=403)
+        if self.path == "/api/settings":
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+            return self.handle_api(lambda: {"printer": k2eta.save_settings(printer=str(body.get("printer", "")).strip())["printer"]})
         if self.path != "/api/predict":
             return self.reply({"error": "not found"}, status=404)
         gcode = self.rfile.read(int(self.headers["Content-Length"]))
@@ -206,9 +255,15 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def server(port=8125):
+    """The page's HTTP server, bound but not yet serving."""
+    return ThreadingHTTPServer(("0.0.0.0" if HOSTS else "127.0.0.1", port), Handler)
+
+
 if __name__ == "__main__":
+    k2eta.ensure_data()
     port = next((int(a) for a in sys.argv[1:] if a.isdigit()), 8125)
-    server = ThreadingHTTPServer(("0.0.0.0" if HOSTS else "127.0.0.1", port), Handler)
+    server = server(port)
     print(f"k2eta on http://127.0.0.1:{port}  (Ctrl+C to stop)")
     if "--no-browser" not in sys.argv:
         webbrowser.open(f"http://127.0.0.1:{port}")

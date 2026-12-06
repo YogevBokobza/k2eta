@@ -4,7 +4,7 @@ Writes one STL per colour to calibration/. Load them together in the slicer as o
 with multiple parts and give each part its own filament. Every band boundary is one filament
 change, so one short print yields many timed changes while the logger is running.
 
-Usage: py -3.12 calibration_model.py [colours=2] [changes=20]
+Usage: py -3.12 tools/calibration_model.py [colours=2] [changes=20]
 
 The colour order covers every change from one colour to another equally often, so each slot
 is loaded after each other slot and every purge volume in the flush table gets used.
@@ -51,7 +51,7 @@ def circuit(colours):
 
 
 def main(colours=2, changes=20):
-    out = Path(__file__).parent / "calibration"
+    out = Path(__file__).resolve().parent.parent / "calibration"
     out.mkdir(exist_ok=True)
     one = circuit(colours)
     assert len(set(zip(one, one[1:]))) == colours * (colours - 1)  # every ordered pair, once

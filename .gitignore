@@ -8,3 +8,8 @@ k2eta.exe
 calibration/*.gcode
 calibration/calibration_filament.3mf
 .env
+build/
+dist/
+settings.json
+measured.json
+.openchamber/

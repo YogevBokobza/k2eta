@@ -22,11 +22,74 @@ import time
 import urllib.request
 from pathlib import Path
 
-HERE = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent  # k2eta.exe lives in this folder
-PROFILE = HERE / "profile.json"
-CONFIG = HERE / "k2.json"
-ARCS = HERE / "arcs.json"
+__version__ = "1.0.0"
+
+FROZEN = getattr(sys, "frozen", False)  # the installed k2eta.exe (PyInstaller)
+HERE = Path(sys.executable).parent if FROZEN else Path(__file__).parent
+RESOURCES = Path(getattr(sys, "_MEIPASS", HERE))  # the page, the default profile and klipper_estimator ship here
+# What k2eta learns and records: logs, the profile, the printer's limits. Next to the code when run
+# from a checkout (and in Docker); in the user's local app data when installed.
+DATA = Path(os.environ.get("K2ETA_DATA") or (
+    Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "k2eta" if FROZEN else HERE))
+PROFILE = DATA / "profile.json"
+CONFIG = DATA / "k2.json"
+ARCS = DATA / "arcs.json"
+SETTINGS = DATA / "settings.json"
 ESTIMATOR_VERSION = "v3.7.3"
+
+
+def ensure_data():
+    """Create the data folder; the first run starts from the calibration that ships with k2eta."""
+    (DATA / "logs").mkdir(parents=True, exist_ok=True)
+    if not PROFILE.exists() and (RESOURCES / "profile.json").exists():
+        PROFILE.write_bytes((RESOURCES / "profile.json").read_bytes())
+
+
+def load_settings():
+    try:
+        return json.loads(SETTINGS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(**changes):
+    """Merge changes into settings.json. Another printer drops the old one's saved limits.
+
+    Only a change from one printer to another: the first choice keeps limits saved before
+    settings.json existed (a checkout that ran logger.py with the address on the command line).
+    """
+    settings = load_settings()
+    old = moonraker(settings.get("printer") or "")
+    if "printer" in changes and old and moonraker(changes["printer"] or "") != old:
+        for path in (CONFIG, ARCS):
+            path.unlink(missing_ok=True)
+    settings.update(changes)
+    DATA.mkdir(parents=True, exist_ok=True)
+    SETTINGS.write_text(json.dumps(settings, indent=1), encoding="utf-8")
+    return settings
+
+
+def moonraker(printer):
+    """Moonraker base URL from what the user typed: an IP, a host name, or a full URL. "" for none."""
+    url = printer.strip().rstrip("/")
+    if not url:
+        return ""
+    if not re.match(r"^https?://", url):
+        url = "http://" + url
+    if not re.search(r":\d+$", url):
+        url += ":7125"
+    return url
+
+
+def ensure_config(printer=None):
+    """Fetch the printer's motion limits once; the simulation needs them. False if no printer is known."""
+    if CONFIG.exists():
+        return True
+    base = moonraker(printer or load_settings().get("printer") or "")
+    if not base:
+        return False
+    fetch_config(base)
+    return True
 CHANGE_START = b"; CP TOOLCHANGE START"
 CHANGE_END = b"M8200 O"  # the CFS hands the nozzle back to the print
 
@@ -34,7 +97,10 @@ CHANGE_END = b"M8200 O"  # the CFS hands the nozzle back to the print
 def estimator():
     """Path of the klipper_estimator binary, downloaded on first use."""
     asset = {"win32": "klipper_estimator.exe", "darwin": "klipper_estimator_osx"}.get(sys.platform, "klipper_estimator_linux")
-    path = HERE / "bin" / asset
+    bundled = RESOURCES / "bin" / asset
+    if bundled.exists():
+        return bundled
+    path = DATA / "bin" / asset
     if not path.exists():
         path.parent.mkdir(exist_ok=True)
         print(f"downloading {asset} {ESTIMATOR_VERSION}")
@@ -59,8 +125,9 @@ def run_estimator(*args):
 
 def fetch_config(base):
     """Save the printer's live motion limits from Moonraker for the simulation."""
-    with CONFIG.open("wb") as f:
-        subprocess.run([estimator(), "--config_moonraker_url", base, "dump-config"], stdout=f, check=True)
+    out = run_estimator("--config_moonraker_url", base, "dump-config").stdout
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_bytes(out)
     with urllib.request.urlopen(f"{base}/printer/objects/query?configfile=settings", timeout=30) as r:
         settings = json.loads(r.read())["result"]["status"]["configfile"]["settings"]
     ARCS.write_text(json.dumps(settings.get("gcode_arcs", {})))
@@ -222,9 +289,92 @@ def start_signature(lines):
     return " ".join(sorted({m.group(1).decode() for line in head if (m := START_MACRO.match(line))}))
 
 
-def base_hidden(lines, profile):
-    """Hidden seconds of the start and end sequences: by start sequence, else the mean of all."""
-    return profile.get("start_hidden", {}).get(start_signature(lines), profile["base_hidden"])
+def start_temperatures(lines):
+    """"<nozzle>/<bed>" the start sequence waits for, such as "220/55", or "" when not found.
+
+    The firmware's heating inside the file (M109 after START_PRINT_V2) is hidden time too, and it
+    grows with the target: a PETG start (250/70) took 50 s longer than a PLA one (220/55).
+    """
+    layers = layer_lines(lines)
+    nozzle = bed = None
+    for line in lines[:layers[0]] if layers else lines:
+        code = line.split(b";")[0]
+        if code.startswith(b"M109") and nozzle is None:
+            m = re.search(rb"S(\d+)", code)
+            nozzle = m and int(m.group(1))
+        elif code.startswith(b"START_PRINT"):
+            m = re.search(rb"BED_TEMP=(\d+)", code)
+            bed = m and int(m.group(1))
+            m = re.search(rb"EXTRUDER_TEMP=(\d+)", code)
+            if m and int(m.group(1)) > 150:  # 7.2 heats to the print temperature here; 7.3 to 140, then M109
+                nozzle = int(m.group(1))
+    return f"{nozzle}/{bed}" if nozzle and bed else ""
+
+
+def start_keys(lines):
+    """Keys of the start time, most specific first: macros with temperatures, then macros only."""
+    sig, temps = start_signature(lines), start_temperatures(lines)
+    return [f"{sig} @{temps}", sig] if temps else [sig]
+
+
+def first_tool(lines):
+    """The filament (slicer T number) the start sequence loads, or None."""
+    layers = layer_lines(lines)
+    for line in lines[:layers[0]] if layers else lines:
+        if line[:1] == b"T" and line[1:].strip().isdigit():
+            return int(line[1:])
+    return None
+
+
+def cfs_slot(value):
+    """A physical CFS slot as "T1A".."T4D", from what logger.py recorded; None when nothing is loaded.
+
+    Logs before 2026-12 hold only the letter of the first CFS unit ("A"); those are unit T1.
+    """
+    if not value or value == "None":
+        return None
+    value = str(value)
+    return value if re.fullmatch(r"T[1-4][A-D]", value) else f"T1{value}" if re.fullmatch(r"[A-D]", value) else None
+
+
+def slot_of(tool, slot_map=None):
+    """The physical slot a filament prints from, when the mapping is known; else None.
+
+    The G-code only names filaments (T0, T1...); the slot each one comes from is chosen in the
+    send dialog and is not in the file. Guessing it from the last print's mapping was tried
+    (2026-12-06, leave-one-out on 51 prints) and made predictions worse: the mapping changes
+    from print to print. So before a print, slot-dependent times use the average slot.
+    """
+    return (slot_map or {}).get(str(tool))
+
+
+def change_seconds(tool, profile, slot_map=None):
+    """Hidden seconds of one filament change away from this filament.
+
+    By the physical slot unloaded (tube length and the CFS unit differ per slot); else by filament
+    number (logs from before slots were recorded); else the mean of the same CFS unit's slots
+    (a second unit that was never measured gets no values of the first); else the mean of all.
+    """
+    hidden = profile.get("change_hidden", {})
+    slot = slot_of(tool, slot_map)
+    if slot in hidden:
+        return hidden[slot]
+    if slot is None and str(tool) in hidden:
+        return hidden[str(tool)]
+    same_unit = [v for k, v in hidden.items() if slot and k[:2] == slot[:2]]
+    if same_unit:
+        return statistics.mean(same_unit)
+    return statistics.mean(hidden.values()) if hidden else 0.0
+
+
+def base_hidden(lines, profile, slot_map=None):
+    """Hidden seconds of the start and end sequences: by start sequence (else the mean of all),
+    plus the offset of the slot the first filament loads from (a longer tube loads slower)."""
+    known = profile.get("start_hidden", {})
+    base = next((known[k] for k in start_keys(lines) if k in known), profile["base_hidden"])
+    tool = first_tool(lines)
+    slot = slot_of(tool, slot_map) if tool is not None else None
+    return base + profile.get("start_slot", {}).get(slot, 0.0)
 
 
 def read_rows(f):
@@ -246,8 +396,8 @@ def measure(log_path):
     """Where one logged print spent time the simulation does not have.
 
     The print is split at the first and last layer change: the start and end sequences carry a
-    fixed hidden time, the body carries hidden time per retraction, and filament changes are
-    timed one by one, by the slot unloaded.
+    fixed hidden time (plus an offset by the slot loaded first), the body carries hidden time per
+    retraction, and filament changes are timed one by one, by the physical slot unloaded.
     """
     with open(log_path, encoding="utf-8") as f:
         header, *rows = list(read_rows(f)) or [None]
@@ -275,42 +425,129 @@ def measure(log_path):
         offsets.append(offsets[-1] + len(line) + 1)
     positions = [r["file_position"] for r in rows]
 
+    def row_at(line_index):  # the first sample in which the G-code reader had got to this line
+        return min(bisect.bisect_left(positions, offsets[line_index]), len(rows) - 1)
+
     def reached(line_index):  # printer clock when the G-code reader first got to this line
-        return rows[min(bisect.bisect_left(positions, offsets[line_index]), len(rows) - 1)]["eventtime"]
+        return rows[row_at(line_index)]["eventtime"]
+
+    slots = [cfs_slot(r.get("cfs_slot")) for r in rows]
+
+    def loaded_before(line_index):  # the physical slot in the toolhead up to this line
+        return next((s for s in reversed(slots[:row_at(line_index) + 1]) if s), None)
 
     layers = layer_lines(lines)
     if len(layers) < 2:
         return None  # another slicer, a test file or a one-layer print: no body to split off
     first, last = layers[0], layers[-1]
     sim_total, sim_first, sim_last = simulate(lines), simulate(lines[:first]), simulate(lines[:last])
+    # Physical slots, from the samples: the G-code only names filaments (T0...), and logs from before
+    # 2026-10-06 recorded no slot. Those keep the filament number as the key.
+    start_slot = next((s for s in slots[:row_at(first) + 1] if s), None)
     by_slot, changes_actual, changes_sim = {}, 0.0, 0.0
-    for start, end, slot in filament_changes(lines):
+    for start, end, unloaded in filament_changes(lines):
         actual = reached(end + 1) - reached(start)
         sim = sim_total - simulate(lines[:start] + lines[end + 1:])
-        by_slot.setdefault(slot, []).append(actual - sim)
+        by_slot.setdefault(loaded_before(start) or str(unloaded), []).append(actual - sim)
         changes_actual += actual
         changes_sim += sim
     ends = (reached(first) - rows[0]["eventtime"] - sim_first) + (rows[-1]["eventtime"] - reached(last) - (sim_total - sim_last))
     body = (reached(last) - reached(first) - changes_actual) - (sim_last - sim_first - changes_sim)
     return {"by_slot": by_slot, "ends": ends, "body": body, "retractions": retractions(lines[first:last]),
-            "changes": sum(len(v) for v in by_slot.values()), "prep": prep, "start": start_signature(lines)}
+            "changes": sum(len(v) for v in by_slot.values()), "prep": prep, "start": start_signature(lines),
+            "start_keys": start_keys(lines), "start_slot": start_slot}
 
 
-def calibrate():
-    measured = []
-    for log_path in sorted((HERE / "logs").glob("*.jsonl")):
-        if not log_path.with_suffix(".gcode").exists():
+MIN_PRINTS = 3  # clean prints before a user's own measurements replace the shipped calibration
+MIN_SLOT_PRINTS = 2  # prints that start from a slot before it gets its own start offset
+MEASURE_VERSION = 4  # part of the measured.json key: a change to measure() re-measures every log
+MIN_RETRACTION_PRINTS = 5  # the per-retraction fit is noisy on fewer
+
+
+def measured_logs(verbose=True):
+    """measure() of every log, cached by file sizes in measured.json: a log is simulated once."""
+    cache_path = DATA / "measured.json"
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+    measured, fresh = [], {}
+    for log_path in sorted((DATA / "logs").glob("*.jsonl")):
+        gcode = log_path.with_suffix(".gcode")
+        if not gcode.exists():
             continue
-        try:
-            m = measure(log_path)
-        except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError) as e:
-            print(f"{log_path.name}: skipped, could not be measured ({type(e).__name__})")
-            continue
-        print(f"{log_path.name}: {'skipped, not a clean print' if m is None else 'ok'}")
+        key = f"{log_path.name}:{log_path.stat().st_size}:{gcode.stat().st_size}:{MEASURE_VERSION}"
+        if key in cache:
+            m = cache[key]
+        else:
+            try:
+                m = measure(log_path)
+            except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError) as e:
+                if verbose:
+                    print(f"{log_path.name}: skipped, could not be measured ({type(e).__name__})")
+                continue
+            if verbose:
+                print(f"{log_path.name}: {'skipped, not a clean print' if m is None else 'ok'}")
+        fresh[key] = m
         if m is not None:
             measured.append(m)
-    if not measured:
-        sys.exit("no clean logs in logs/")
+    cache_path.write_text(json.dumps(fresh), encoding="utf-8")
+    return measured
+
+
+def start_times(measured):
+    """Start-and-end hidden time per start sequence, and an offset per slot the first filament
+    loaded from: ends = start_hidden[sequence] + start_slot[slot].
+
+    A sequence is keyed twice: with the temperatures it heats to ("<macros> @220/55") and by its
+    macros alone, for temperatures not printed yet. The times and the slot offsets are fitted
+    together (alternating means, on the most specific key), since prints from one slot may mostly
+    use one sequence. A slot needs MIN_SLOT_PRINTS prints for an offset; offsets average to zero
+    over the prints that have one, so an unknown slot (offset 0) gets the average slot.
+    """
+    def keys(m):
+        return m.get("start_keys") or [m["start"]]
+
+    offset = {}
+    for _ in range(20):
+        by_key = {}
+        for m in measured:
+            by_key.setdefault(keys(m)[0], []).append(m["ends"] - offset.get(m.get("start_slot"), 0.0))
+        start_hidden = {k: statistics.mean(v) for k, v in by_key.items()}
+        by_slot = {}
+        for m in measured:
+            if m.get("start_slot"):
+                by_slot.setdefault(m["start_slot"], []).append(m["ends"] - start_hidden[keys(m)[0]])
+        offset = {k: statistics.mean(v) for k, v in by_slot.items() if len(v) >= MIN_SLOT_PRINTS}
+        counted = [m["start_slot"] for m in measured if m.get("start_slot") in offset]
+        if counted:
+            centre = statistics.mean(offset[s] for s in counted)
+            offset = {k: v - centre for k, v in offset.items()}
+    by_macros = {}
+    for m in measured:
+        if len(keys(m)) > 1:
+            by_macros.setdefault(keys(m)[1], []).append(m["ends"] - offset.get(m.get("start_slot"), 0.0))
+    start_hidden.update({k: statistics.mean(v) for k, v in by_macros.items()})
+    return ({k: round(v, 1) for k, v in sorted(start_hidden.items())},
+            {k: round(v, 1) for k, v in sorted(offset.items())})
+
+
+def calibrate(verbose=True):
+    """Rebuild profile.json from the clean logs. Returns the profile, or None with too few prints.
+
+    What the logs do not cover keeps the shipped value: a slot never unloaded mid-print, a start
+    sequence never printed, the per-retraction time with fewer than MIN_RETRACTION_PRINTS prints.
+    Change times are keyed by physical slot ("T1A"), or by filament number ("0") for logs that did
+    not record slots.
+    """
+    measured = measured_logs(verbose)
+    if len(measured) < MIN_PRINTS:
+        if verbose:
+            print(f"{len(measured)} clean print(s) logged; calibration starts at {MIN_PRINTS}. "
+                  "Until then the shipped calibration is used.")
+        return None
+    shipped = RESOURCES / "profile.json"
+    base = json.loads(shipped.read_text()) if shipped.exists() else {}
     # Body hidden time = per_retraction * retractions + lead * filament changes, least squares.
     # lead is negative: the G-code reader runs about two seconds ahead of the nozzle when a
     # change starts, so each timed change window is that much too long and the body too short.
@@ -324,49 +561,54 @@ def calibrate():
         per_retraction, lead = (rb * cc - cb * rc) / det, (cb * rr - rb * rc) / det
     else:  # only single-colour logs, or only one kind of print: no way to separate the two
         per_retraction, lead = (rb / rr if rr and not cc else 0.0), 0.0
+    if sum(1 for m in measured if m["retractions"]) < MIN_RETRACTION_PRINTS and "retraction_hidden" in base:
+        per_retraction = base["retraction_hidden"]
     by_slot = {}
     for m in measured:
         for slot, hidden in m["by_slot"].items():
-            by_slot.setdefault(slot, []).extend(hidden)
+            by_slot.setdefault(str(slot), []).extend(hidden)
     prep = [m["prep"] for m in measured if m["prep"] is not None]
-    by_start = {}
-    for m in measured:
-        by_start.setdefault(m["start"], []).append(m["ends"])
+    start_hidden, start_slot = start_times(measured)
     profile = {
         "base_hidden": round(statistics.mean(m["ends"] for m in measured), 1),  # a start sequence not seen yet
-        "start_hidden": {start: round(statistics.mean(v), 1) for start, v in sorted(by_start.items())},
+        "start_hidden": {**base.get("start_hidden", {}), **start_hidden},
+        "start_slot": {**base.get("start_slot", {}), **start_slot},
         "retraction_hidden": round(per_retraction, 4),
-        "change_hidden": {str(slot): round(statistics.mean(v) + lead, 1) for slot, v in sorted(by_slot.items())},
+        "change_hidden": {**base.get("change_hidden", {}),
+                          **{slot: round(statistics.mean(v) + lead, 1) for slot, v in sorted(by_slot.items())}},
         # ponytail: median, so a printer left heating for half an hour does not move it. Preparation
         # depends on how cold the bed and nozzle start; model it on start temperature once there are
         # enough logs from both cold and hot starts.
-        "prep": round(statistics.median(prep), 1) if prep else None,
+        "prep": round(statistics.median(prep), 1) if prep else base.get("prep"),
         "prints": len(measured),
     }
     PROFILE.write_text(json.dumps(profile, indent=1) + "\n")
-    print(json.dumps(profile, indent=1))
-    for slot, v in sorted(by_slot.items()):
-        print(f"change away from slot {slot}: {statistics.mean(v) + lead:.1f} s hidden, spread {max(v) - min(v):.1f}, n={len(v)}")
-    if by_slot:
-        mean = statistics.mean(x for v in by_slot.values() for x in v) + lead
-        print(f"slicer: set machine_load_filament_time + machine_unload_filament_time to {mean:.0f} s in total")
+    if verbose:
+        print(json.dumps(profile, indent=1))
+        for slot, v in sorted(by_slot.items()):
+            print(f"change away from slot {slot}: {statistics.mean(v) + lead:.1f} s hidden, spread {max(v) - min(v):.1f}, n={len(v)}")
+        if by_slot:
+            mean = statistics.mean(x for v in by_slot.values() for x in v) + lead
+            print(f"slicer: set machine_load_filament_time + machine_unload_filament_time to {mean:.0f} s in total")
+    return profile
 
 
-def hidden_time(lines, profile):
+def hidden_time(lines, profile, slot_map=None):
     """(filament change count, their hidden seconds, hidden seconds of retractions) for these lines."""
-    hidden = profile["change_hidden"]
-    fallback = statistics.mean(hidden.values()) if hidden else 0.0  # a slot never calibrated
     changes = filament_changes(lines)
-    return (len(changes), sum(hidden.get(str(slot), fallback) for _, _, slot in changes),
+    return (len(changes), sum(change_seconds(tool, profile, slot_map) for _, _, tool in changes),
             profile.get("retraction_hidden", 0.0) * retractions(lines))
 
 
-def predict(lines, profile=None):
-    """Predicted seconds for G-code lines, from the file starting to the print ending."""
+def predict(lines, profile=None, slot_map=None):
+    """Predicted seconds for G-code lines, from the file starting to the print ending.
+
+    slot_map ({"0": "T1B", ...}) is the printer's filament-to-slot mapping, when known.
+    """
     profile = profile or json.loads(PROFILE.read_text())
-    changes, change_time, retraction_time = hidden_time(lines, profile)
+    changes, change_time, retraction_time = hidden_time(lines, profile, slot_map)
     sim = simulate(lines)
-    base = base_hidden(lines, profile)
+    base = base_hidden(lines, profile, slot_map)
     total = sim + change_time + retraction_time + base
     layers = layer_lines(lines)
     return {"total": total, "from_first_layer": total - (simulate(lines[:layers[0]]) if layers else 0.0),
@@ -418,10 +660,9 @@ def post_process(path):
     changes = filament_changes(lines)
     # ponytail: the start and end sequences share base_hidden half and half; only their sum is measured.
     hidden, change_at, n_ret, k = p["base_hidden"] / 2, 0, 0, 0
-    fallback = statistics.mean(profile["change_hidden"].values()) if profile["change_hidden"] else 0.0  # as hidden_time
     for i, line in enumerate(lines):
         if change_at < len(changes) and i > changes[change_at][1]:
-            hidden += profile["change_hidden"].get(str(changes[change_at][2]), fallback)
+            hidden += change_seconds(changes[change_at][2], profile)
             change_at += 1
         if line.startswith(b"G1 E-"):
             n_ret += 1
@@ -450,7 +691,7 @@ def post_process(path):
     return p
 
 
-def watch(folder=None, interval=0.5):
+def watch(folder=None, interval=0.5, stop=None):
     """Post-process every G-code Creality Print slices, so "send to printer" uploads k2eta's numbers.
 
     Creality Print's send dialog uploads the plate's temporary G-code as sliced and never runs
@@ -467,9 +708,9 @@ def watch(folder=None, interval=0.5):
     at once rewrote each other's output every 1.4 s for hours and hung every send.
     """
     folder = Path(folder or Path(tempfile.gettempdir()) / "crealityprint_model")
-    print(f"k2eta: watching {folder} for new slices (Ctrl+C to stop)")
-    done, pending = {}, {}
-    while True:
+    print(f"k2eta: watching {folder} for new slices")
+    done, pending, told = {}, {}, False
+    while not (stop and stop.is_set()):
         for path in folder.glob("*/*/Metadata/*.gcode"):
             try:
                 stamp = (path.stat().st_mtime_ns, path.stat().st_size)
@@ -479,6 +720,15 @@ def watch(folder=None, interval=0.5):
                 continue
             if pending.get(path) != stamp:  # changed since the last look: wait one more round
                 pending[path] = stamp
+                continue
+            try:  # the simulation needs the printer's limits: no printer chosen yet, or it is off
+                ready, reason = ensure_config(), "choose the printer on the page first; slices are left as they are"
+            except Exception as e:
+                ready, reason = False, f"could not read the printer's limits ({e}); trying again"
+            if not ready:
+                if told != reason:  # once, not every half second
+                    print(f"k2eta: {reason}")
+                    told = reason
                 continue
             try:
                 p = post_process(path)
@@ -492,22 +742,45 @@ def watch(folder=None, interval=0.5):
                 continue
             done[path] = (path.stat().st_mtime_ns, path.stat().st_size)  # after our own write; a later change is a new stamp
             pending.pop(path, None)
-        time.sleep(interval)
+        if stop:
+            stop.wait(interval)
+        else:
+            time.sleep(interval)
 
 
 def hms(seconds):
     return f"{int(seconds) // 3600}h {int(seconds) % 3600 // 60:02d}m {int(seconds) % 60:02d}s"
 
 
+USAGE = """k2eta {version}: print-time prediction for the Creality K2 with CFS
+
+  k2eta                         run in the background: tray icon, page, logger, slice watcher
+  k2eta predict <file.gcode>    predicted duration and finish time
+  k2eta calibrate               learn the profile from the logged prints
+  k2eta post-process <file>     rewrite M73 and the time header in place (slicer script)
+  k2eta watch                   rewrite every slice Creality Print makes (the app does this too)
+
+Data: {data}"""
+
+
 def main():
-    if sys.argv[1] == "calibrate":
+    ensure_data()
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(USAGE.format(version=__version__, data=DATA))
+    elif sys.argv[1] in ("-V", "--version"):
+        print(__version__)
+    elif sys.argv[1] == "calibrate":
         calibrate()
     elif sys.argv[1] == "watch":
         watch(*sys.argv[2:3])
-    elif sys.argv[1] == "post-process" or len(sys.argv) == 2:  # a slicer may pass only the G-code path
+    elif sys.argv[1] == "post-process" or (len(sys.argv) == 2 and Path(sys.argv[1]).is_file()):  # a slicer may pass only the path
+        ensure_config()
         p = post_process(Path(sys.argv[-1]))
         print(f"k2eta: M73 and time header rewritten, {hms(p['total'])} from file start to end")
-    else:
+    elif sys.argv[1] == "predict" and len(sys.argv) > 2:
+        if not ensure_config():
+            sys.exit("k2eta: no printer chosen yet. Run the app once and choose it on the page,\n"
+                     f"or put {{\"printer\": \"<printer-ip>\"}} in {SETTINGS}")
         p = predict(Path(sys.argv[2]).read_bytes().split(b"\n"))
         if p["pauses"]:
             print(f"pauses in the file:       layer {', '.join(map(str, p['pauses']))}: the print waits for you there; that time is not included")
@@ -516,15 +789,24 @@ def main():
         print(f"filament changes:        {p['changes']}, {p['change_hidden']:.0f} s of CFS time the G-code does not show")
         print(f"finish if started now:   {time.strftime('%a %Y-%m-%d %H:%M', time.localtime(time.time() + p['total']))}"
               "  (plus heating and levelling before the file starts)")
+    else:
+        sys.exit(USAGE.format(version=__version__, data=DATA))
+
+
+def run_cli():
+    """main() with a log of any failure: a slicer only shows "script failed"."""
+    try:
+        main()
+    except Exception:
+        import traceback
+        DATA.mkdir(parents=True, exist_ok=True)
+        (DATA / "post-process.log").open("a", encoding="utf-8").write(
+            f"{time.strftime('%Y-%m-%d %H:%M:%S')} {sys.argv[1:]}\n{traceback.format_exc()}\n")
+        raise
 
 
 if __name__ == "__main__":
-    if sys.stdout is None:  # started by pythonw (scheduled task, no window): keep the output in a file
-        sys.stdout = sys.stderr = open(Path(__file__).parent / "k2eta.log", "a", buffering=1, encoding="utf-8")
-    try:
-        main()
-    except Exception:  # the slicer only shows "script failed": keep the reason next to the exe
-        import traceback
-        (HERE / "post-process.log").open("a", encoding="utf-8").write(
-            f"{time.strftime('%Y-%m-%d %H:%M:%S')} {sys.argv[1:]}\n{traceback.format_exc()}\n")
-        raise
+    if sys.stdout is None:  # started by pythonw (no window): keep the output in a file
+        DATA.mkdir(parents=True, exist_ok=True)
+        sys.stdout = sys.stderr = open(DATA / "k2eta.log", "a", buffering=1, encoding="utf-8")
+    run_cli()

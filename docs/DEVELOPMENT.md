@@ -1,12 +1,11 @@
-# k2eta status (updated 2026-11-24)
+# k2eta: development notes (updated 2026-12-06)
 
-Read this first in a new session. k2eta predicts print time on the Creality K2 Plus + CFS
-from sliced G-code. Repo: https://github.com/YogevBokobza/k2eta (MIT), local checkout
-`D:\Projects\k2eta`. It grew inside https://github.com/YogevBokobza/3dPrintAI (PR #1, merged
-2026-10-07) and moved here the same day; the k2tune experiment log there (`experiments/log.jsonl`,
-rounds 36–66) holds the print-quality side of the same test prints.
+How the model was built and checked, what each part does, and what is still open. Users want
+the [README](../README.md); this is for contributors and for anyone checking the numbers.
+k2eta grew inside the author's 3dPrintAI repository (its k2tune experiment log, rounds 36–66,
+holds the print-quality side of the same test prints) and moved here on 2026-10-07.
 
-## Goal agreed with the user
+## Goals
 
 - Predict the time from the file starting to the print ending within ±2% on clean prints
   (no pause, no speed change), plus the preparation time and a finish clock time.
@@ -36,13 +35,29 @@ rounds 36–66) holds the print-quality side of the same test prints.
     7.2.2's plain `START_PRINT`: about 83 s. Creality Print 7.3.0 (used since 2026-10-10)
     starts the nozzle at 140 °C and adds `PURGE_CHECK`, `BOX_GO_TO_EXTRUDE_POS`, `M109 S220`,
     `BOX_NOZZLE_CLEAN` and `PURGE_LIFT`: about 103 s with `START_PRINT`, 109 s with
-    `START_PRINT_V2`. A start sequence never logged uses `base_hidden`, the mean of all prints;
+    `START_PRINT_V2`. A start sequence never logged uses `base_hidden`, the mean of all prints.
+    Since 2026-12-06 each sequence is also keyed with the temperatures it heats to
+    (`start_temperatures()`, `"<macros> @250/70"`): the firmware's `M109` wait inside the file is
+    hidden time too, and the first PETG print (250/70) took 50 s longer than PLA (220/55).
+    Temperatures not printed yet use the sequence's own mean, then `base_hidden`. Leave-one-out
+    on 51 prints: PETG −0.8% → +0.4%, within 1% 43 → 46, median 0.27% → 0.33% (noise);
+  - `start_slot`: an offset by the physical CFS slot the first filament loads from (tube length):
+    T1A +1.9 s, T1B −3.7 s, T1C −4.3 s, fitted together with the sequence times
+    (`start_times()`, alternating means; a slot needs 2 prints). The G-code does not say which slot
+    a filament comes from (the send dialog maps it), so predictions before printing use the
+    average slot (offset 0); `predict(lines, slot_map=...)` applies it when the mapping is known.
+    Guessing the mapping from the last print was tried and made leave-one-out worse (within 1%
+    46 → 40; a 2-colour print went to +2.8%): the user's mapping changes between prints;
   - `retraction_hidden`: about 0.033 s per `G1 E-` line (0.05 on the first 11 prints). Empirical;
     the physical cause is not known, and the line count is only a proxy: the band box went from
     117 to 234 such lines on 2026-10-09 (same model, new slice) while its body hidden time stayed
     at about 7 s. Z-hops, wipes and layer count fit worse (leave-one-out, 2026-11-24);
-  - CFS cut, retract and load (`M8200`): 58–68 s per change, keyed by the slot being
-    **unloaded** (not the one loaded).
+  - CFS cut, retract and load (`M8200`): 58–70 s per change, keyed by the slot being
+    **unloaded** (not the one loaded). Since 2026-12-06 by physical slot (`T1A`…`T4D`, from the
+    logger's `cfs_slot`, which now covers all four CFS units); logs from before 2026-10-06 have no
+    slot and keep the filament number (`"0"`). Prediction (`change_seconds()`): the physical slot
+    when the mapping is known, else the filament-number value, else the mean of the same CFS unit,
+    else the mean of all; a second CFS unit gets its own values once it has been measured.
 - Current values are in `profile.json` (39 prints, recalibrated 2026-11-24).
 
 ## Evidence so far
@@ -86,70 +101,84 @@ multi-colour pass on a model never used for calibration (12 changes, −0.18%).
 
 ## Files
 
-- `logger.py <moonraker url>`: leave running during prints. Writes `logs/<time>_<name>.jsonl`
-  plus a copy of the G-code; keeps 20 minutes of history so the preparation phase (the
-  firmware reports `standby` while heating and levelling) is in the log. Also records the chamber
-  temperature, chamber fan speed, the CFS measuring wheel and the loaded slot letter
-  (`box.T1.measuring_wheel`, `box.T1.filament`; for k2tune's diagnosis, not used by the model).
-  The filament load at the start of every print (toolhead is empty between prints) happens
-  inside the file's start sequence, about 50 s in, so it is part of `base_hidden`.
+- `app.py`: the Windows app (`k2eta.exe` when installed). One process, one instance (named
+  mutex `Local\k2eta`): the page server, the logger and the watcher as threads, and a tray icon
+  (open the page, status with k2eta's finish time, start with Windows through the
+  `HKCU\...\Run` value `k2eta`, open the data folder, quit) with a notification when a print
+  finishes. A second start opens the page of the first. `--background` (the logon command)
+  skips opening the page unless no printer is chosen yet. Output: `k2eta.log` in the data folder,
+  rotated at 2 MB. Replaces `background.ps1` (two `pythonw` processes started from Startup
+  shortcuts), which ran two watchers at once on 2026-10-08 (see Pitfalls).
+- Data folder (`k2eta.DATA`): next to the code in a checkout and in Docker;
+  `%LOCALAPPDATA%\k2eta` in the installed app; `K2ETA_DATA` overrides both. Holds `logs/`,
+  `profile.json` (copied from the shipped one on first run), `k2.json` and `arcs.json` (the
+  printer's limits, fetched on first use and dropped when another printer is chosen),
+  `settings.json` (`printer`), `bin/` (klipper_estimator when not bundled), the logs.
+- `logger.py`: `run(printer, stop, on_end)` samples the printer every 0.5 s while printing and
+  writes `logs/<time>_<name>.jsonl` plus a copy of the G-code; keeps 20 minutes of history so the
+  preparation phase (the firmware reports `standby` while heating and levelling) is in the log.
+  Also records the chamber temperature, chamber fan speed, the CFS measuring wheel and the loaded
+  slot letter (`box.T1.measuring_wheel`, `box.T1.filament`; not used by the model). The filament
+  load at the start of every print (the toolhead is empty between prints) happens inside the
+  file's start sequence, about 50 s in, so it is part of the start hidden time.
+  On its own: `py -3.12 logger.py <printer-ip>`.
 - `k2eta.py calibrate`: rebuilds `profile.json` from every clean log.
-- `k2eta.py predict <file.gcode>`: prediction for a file.
+- `k2eta.py predict <file.gcode>`: prediction for a file. Reports slicer pauses (`PAUSE`,
+  `M600`) with their layer; the wait is not included.
 - `k2eta.py post-process <file.gcode>`: rewrites the slicer's `M73 P R` lines and the
   `; estimated printing time` header in place with k2eta's numbers (klipper_estimator's own
   `post-process` for the simulated elapsed time at every M73, plus the hidden time passed by
-  then). `k2eta.exe` (PyInstaller one-file, git-ignored, build:
-  `py -3.12 -m PyInstaller --onefile --name k2eta --distpath . k2eta.py` from the repo root) must sit
-  in this folder next to `profile.json`, `k2.json`, `arcs.json` and `bin/`. Creality Print:
-  process preset → Others → post-processing scripts, one line:
-  `"D:\Projects\k2eta\k2eta.exe" post-process`. About 8 s per export. Also asks the slicer to rename the
-  output with k2eta's time (`<gcode>.output_name`, the PrusaSlicer/Orca convention). Creality
-  Print's source (master, 2026-09-24) honours it on Export (`BackgroundSlicingProcess::finalize_gcode`)
-  and on print-host uploads (`prepare_upload`, the "Fluidd" device type 1001). Tried 2026-10-08 in
-  Creality Print 7.2.2: the printer added as Add Device → Other → Octo/Klipper
-  (`http://192.168.1.50:7125`, Moonraker's `octoprint_compat` answers) is saved in `deviceInfo.json`
-  but never appears in the WiFi device list, so it cannot become the current device and its
-  "Send print" path is unreachable. Export was not tried (the user does not export).
-- `predict` reports slicer pauses (`PAUSE`, `M600`) with their layer; the wait is not included.
-- `k2eta.py watch`: rewrites every slice Creality Print makes in its temp folder
-  (`%TEMP%\crealityprint_model\*\*\Metadata\*.gcode`) as soon as it stops changing, because the
-  slicer's "send to printer" uploads that file as sliced and never runs post-processing scripts
-  (`SendToPrinter.cpp`, `handle_send_gcode` → `get_tmp_gcode_path()`). The file name on the
-  printer keeps the slicer's time; the content carries k2eta's `M73`. That name is built in
-  `print_manage/App/SendToPrinter.cpp` as `<object>_<filament>_<slicer time>` from the slicer's
-  in-memory estimate (it ignores `filename_format`); the send dialog lets the user edit it.
-  Moonraker refuses to move a file that is printing ("File currently in use", 403).
+  then). Installed: Creality Print → process preset → Others → Post-processing scripts, one
+  line, `"%LOCALAPPDATA%\Programs\k2eta\k2eta.exe" post-process` with the path written out.
+  Also asks the slicer to rename the output with k2eta's time (`<gcode>.output_name`, the
+  PrusaSlicer/Orca convention). Creality Print's source (master, 2026-09-24) honours it on Export
+  (`BackgroundSlicingProcess::finalize_gcode`) and on print-host uploads (`prepare_upload`, the
+  "Fluidd" device type 1001). Tried 2026-10-08 in Creality Print 7.2.2: the printer added as Add
+  Device → Other → Octo/Klipper (Moonraker's `octoprint_compat` answers) is saved in
+  `deviceInfo.json` but never appears in the WiFi device list, so it cannot become the current
+  device and its "Send print" path is unreachable. Export was not tried.
+- `k2eta.py watch` (a thread of the app): rewrites every slice Creality Print makes in its temp
+  folder (`%TEMP%\crealityprint_model\*\*\Metadata\*.gcode`) as soon as it stops changing,
+  because the slicer's "send to printer" uploads that file as sliced and never runs
+  post-processing scripts (`SendToPrinter.cpp`, `handle_send_gcode` → `get_tmp_gcode_path()`).
+  The file name on the printer keeps the slicer's time; the content carries k2eta's `M73`. That
+  name is built in `print_manage/App/SendToPrinter.cpp` as `<object>_<filament>_<slicer time>`
+  from the slicer's in-memory estimate (it ignores `filename_format`); the send dialog lets the
+  user edit it. Moonraker refuses to move a file that is printing ("File currently in use", 403).
   The send re-stamps the `; creality_task_id` line in that file, and the watcher sees that as a
   change. Since 2026-10-08 `post_process` writes only when its output differs from the file, so a
   file that already carries k2eta's numbers is never rewritten (a write truncates the file first,
-  which hung the upload at "Uploading 100%").
-- `background.ps1 status|start|stop|enable|disable`: the watcher and the logger run at logon
-  without a window (shortcuts to `pythonw.exe` in the user's Startup folder, created
-  2026-10-07; `schtasks ONLOGON` needs admin and was not used). Output goes to `k2eta.log` and
-  `logger.log` here. `stop` is until the next logon; `disable` removes the shortcuts.
-- `web.py` live ETA: while `paused` the remaining time is held and includes about 60 s for the
-  restart (reheat, purge, wipe); for 60 s after Resume the countdown waits; pauses still ahead in
-  the file are listed, their wait excluded.
-- `web.py [port] [--no-browser]`: local page on http://127.0.0.1:8125 (prediction with
-  breakdown and thumbnail, live ETA, accuracy history, refresh interval, EN/HE).
-- `calibration_model.py [colours] [changes]`, `long_test_model.py [section height]`:
+  which hung the upload at "Uploading 100%"). With no printer chosen the watcher leaves slices
+  alone.
+- `web.py` (a thread of the app; on its own `py -3.12 web.py [port] [--no-browser]`): the page
+  on http://127.0.0.1:8125: prediction with breakdown and thumbnail, live ETA, accuracy history,
+  printer search (`/api/discover` probes port 7125 on every address of the computer's private /24
+  networks, about 6 s), English and Hebrew. Live ETA: while `paused` the remaining time is held
+  and includes about 60 s for the restart (reheat, purge, wipe); for 60 s after Resume the
+  countdown waits; pauses still ahead in the file are listed, their wait excluded.
+- `packaging/`: `build.ps1` builds `dist\k2eta\` (`k2eta.exe`, the tray app, and
+  `k2eta-cli.exe`, the same commands with terminal output, over one `_internal` folder; spec in
+  `k2eta.spec`, klipper_estimator bundled) and, with Inno Setup 6, the per-user installer
+  `dist\k2eta-setup-<version>.exe` (`k2eta.iss`; no admin; optional start with Windows;
+  uninstall keeps the data folder). `.github/workflows/build.yml` runs the tests and the build on
+  every pull request (installer as an artifact) and publishes a release for a tag `v<version>`
+  that matches `__version__` in `k2eta.py`.
+- `tools/calibration_model.py [colours] [changes]`, `tools/long_test_model.py [section height]`:
   generators for the test models in `calibration/`.
-- `feasibility.py`: the original phase-1 check; superseded by `k2eta.py`.
-- `tests/test_k2eta.py` (repo root): unittest checks for the G-code parsers and
-  `expand_arcs` geometry; `py -3.12 -m unittest discover tests` from the repo root.
-- Git-ignored: `bin/`, `logs/`, `k2.json`, `arcs.json`, exported `calibration/*.gcode`,
-  `calibration/calibration_filament.3mf` (contains the printer IP).
+- `tests/test_k2eta.py`: unittest checks for the G-code parsers, `expand_arcs` geometry,
+  post-processing and settings; `py -3.12 -m unittest discover tests` from the repo root.
+- Git-ignored: `bin/`, `logs/`, `k2.json`, `arcs.json`, `settings.json`, `build/`, `dist/`,
+  exported `calibration/*.gcode`, `calibration/calibration_filament.3mf` (contains a printer IP).
 
 ## How a pre-registered test goes
 
-1. User slices, exports the G-code to `calibration/`, and gives the path. Do not let
-   them send it to the printer yet.
-2. Run `py -3.12 k2eta.py predict <path>` and tell the user the number before the print.
-3. User starts `py -3.12 logger.py http://192.168.1.50:7125`, then sends the same slice
-   (no re-slicing: check with `cmp -l` afterwards). Creality Print stamps a new timestamp
-   into the `; creality_task_id` comment (line 8) when it sends, so up to a few bytes in
-   that one line may differ; anything else means a re-slice.
-4. After `print ended`: compare `total_duration` in the last log row with the prediction,
+1. Slice, export the G-code to `calibration/`. Do not send it to the printer yet.
+2. Run `k2eta-cli predict <path>` (or `py -3.12 k2eta.py predict <path>`) and write the
+   number down before the print.
+3. With the logger running (the app, or `logger.py`), send the same slice (no re-slicing: compare
+   the files afterwards). Creality Print stamps a new `; creality_task_id` when it sends, and the
+   watcher rewrites the `M73` lines and the time header; anything else differing means a re-slice.
+4. After the print ends: compare `total_duration` in the last log row with the prediction,
    then run `calibrate`.
 
 ## Known gaps, in rough priority
@@ -184,8 +213,8 @@ multi-colour pass on a model never used for calibration (12 changes, −0.18%).
 8. `cube_35` (one layer, 2026-10-12, first print after a printer reboot): total minus
    print_duration was 193 s instead of about 80; the model was 16% short. Unexplained. `measure`
    skips one-layer prints, as they have no body to split off.
-9. `k2eta.exe` was not rebuilt after the 2026-11-24 changes (`start_hidden`, `gcode_only`); the
-   watcher runs `k2eta.py`, so only the slicer post-processing path uses the old code.
+9. Packaging: the exe is not code-signed, so Windows SmartScreen warns on the first run. Only
+   Creality Print's temp folder is watched; OrcaSlicer and Bambu Studio "send" paths are not.
 10. Slicer values measured for this printer: `machine_load_filament_time` +
    `machine_unload_filament_time` = 64 s in total (default 54). The split is not measurable
    from the logs; 31 + 33 keeps Creality's ratio.
@@ -202,7 +231,7 @@ multi-colour pass on a model never used for calibration (12 changes, −0.18%).
   at "Uploading 100%" with the printer in standby; cancel and resend worked. One watcher alone
   also rewrote the file about 1 s after each send's task-id stamp (the Benchy at 19:11). Fixed
   by the write-only-if-different check above. With it, two watchers are harmless. The extra
-  watcher's origin is unknown: `background.ps1 status` lists the running ones.
+  watcher's origin is unknown. The app (2026-12) runs one watcher per user, guarded by a mutex.
   Creality Print also changes the temp file about every 20 min while a project is open (14:48
   Benchy, 15:10 to 18:51). The cause and the content of that change were not checked. If it
   keeps k2eta's numbers, the watcher now writes nothing; if it restores the slicer's M73, the

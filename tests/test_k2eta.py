@@ -10,7 +10,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import k2eta  # noqa: E402
 
-# This printer's gcode_arcs (Creality's chord-tolerance variant; see STATUS.md).
+# This printer's gcode_arcs (Creality's chord-tolerance variant; see docs/DEVELOPMENT.md).
 ARCS = {"resolution": 0.012, "max_mm_per_arc_segment": 1.0, "min_mm_per_arc_segment": 0.1}
 
 
@@ -88,6 +88,31 @@ class GcodeOnlyTest(unittest.TestCase):
         lines = [b"G1 X1", b"; comment", b"", b"\r", b"SET_PRESSURE_ADVANCE ADVANCE=0.04",
                  b"  T1", b"--------------------------83db418c1e8bda68--\r"]
         self.assertEqual(k2eta.gcode_only(lines), lines[:6])
+
+
+class SettingsTest(unittest.TestCase):
+    def test_moonraker_url(self):
+        self.assertEqual(k2eta.moonraker("192.168.1.50"), "http://192.168.1.50:7125")
+        self.assertEqual(k2eta.moonraker(" http://k2.lan:7125/ "), "http://k2.lan:7125")
+        self.assertEqual(k2eta.moonraker("https://k2.lan"), "https://k2.lan:7125")
+        self.assertEqual(k2eta.moonraker(""), "")
+
+    def test_new_printer_drops_saved_limits(self):
+        d = Path(tempfile.mkdtemp())
+        with mock.patch.multiple(k2eta, DATA=d, SETTINGS=d / "settings.json", CONFIG=d / "k2.json", ARCS=d / "arcs.json"):
+            (d / "k2.json").write_text("{}")
+            k2eta.save_settings(printer="192.168.1.50")  # the first choice keeps limits saved before
+            self.assertTrue((d / "k2.json").exists())
+            k2eta.save_settings(printer="http://192.168.1.50:7125")  # the same printer, typed differently
+            self.assertTrue((d / "k2.json").exists())
+            k2eta.save_settings(printer="192.168.1.51")
+            self.assertFalse((d / "k2.json").exists())
+            self.assertEqual(k2eta.load_settings(), {"printer": "192.168.1.51"})
+
+    def test_no_printer_no_config(self):
+        d = Path(tempfile.mkdtemp())
+        with mock.patch.multiple(k2eta, SETTINGS=d / "settings.json", CONFIG=d / "k2.json"):
+            self.assertFalse(k2eta.ensure_config())
 
 
 class ReadRowsTest(unittest.TestCase):
@@ -232,6 +257,83 @@ class HiddenTimeTest(unittest.TestCase):
     def test_unknown_slot_uses_mean(self):
         lines = [b"T5", b"; CP TOOLCHANGE START", b"T7", b"M8200 O1"]
         self.assertEqual(k2eta.hidden_time(lines, self.PROFILE), (1, 65.0, 0.0))
+
+
+
+class SlotTest(unittest.TestCase):
+    PROFILE = {"base_hidden": 100.0, "start_hidden": {"START_PRINT": 80.0},
+               "start_slot": {"T1A": 2.0, "T1B": -5.0},
+               "change_hidden": {"T1A": 60.0, "T1B": 64.0, "T1C": 70.0, "0": 61.0}}
+
+    def test_change_by_physical_slot(self):
+        p = self.PROFILE
+        self.assertEqual(k2eta.change_seconds(0, p, {"0": "T1B"}), 64.0)  # mapping known: by physical slot
+        self.assertEqual(k2eta.change_seconds(1, p, {"1": "T1C"}), 70.0)
+        self.assertEqual(k2eta.change_seconds(0, p), 61.0)  # not known: by filament number, from old logs
+        self.assertAlmostEqual(k2eta.change_seconds(1, p), (60 + 64 + 70 + 61) / 4)  # else the mean
+
+    def test_unmeasured_slot_falls_back_to_its_unit_then_all(self):
+        p = self.PROFILE
+        self.assertAlmostEqual(k2eta.change_seconds(3, p, {"3": "T1D"}), (60 + 64 + 70) / 3)  # same CFS unit
+        self.assertAlmostEqual(k2eta.change_seconds(5, p, {"5": "T2A"}), (60 + 64 + 70 + 61) / 4)  # second unit: all
+        self.assertEqual(k2eta.change_seconds(0, {"change_hidden": {"0": 61.0}}), 61.0)  # old profile, by filament
+
+    def test_start_offset_by_first_slot(self):
+        lines = [b"START_PRINT EXTRUDER_TEMP=220", b"T0", b";LAYER_CHANGE", b"G1 X1", b";LAYER_CHANGE"]
+        self.assertEqual(k2eta.base_hidden(lines, self.PROFILE, {"0": "T1B"}), 75.0)  # T0 from T1B: 80 - 5
+        self.assertEqual(k2eta.base_hidden(lines, self.PROFILE, {"0": "T1C"}), 80.0)  # no offset for T1C
+        self.assertEqual(k2eta.base_hidden(lines, self.PROFILE), 80.0)  # slot not known: the average slot
+        self.assertEqual(k2eta.base_hidden(lines, {"base_hidden": 90.0}), 90.0)
+
+    def test_start_times_separate_sequence_and_slot(self):
+        measured = [{"start": "S1", "start_slot": "T1A", "ends": 82}, {"start": "S1", "start_slot": "T1A", "ends": 84},
+                    {"start": "S1", "start_slot": "T1B", "ends": 74}, {"start": "S1", "start_slot": "T1B", "ends": 76},
+                    {"start": "S2", "start_slot": "T1A", "ends": 103}, {"start": "S2", "start_slot": "T1B", "ends": 95},
+                    {"start": "S2", "start_slot": None, "ends": 99}, {"start": "S1", "start_slot": "T1C", "ends": 80}]
+        start, slot = k2eta.start_times(measured)
+        self.assertEqual(set(slot), {"T1A", "T1B"})  # T1C has one print: no offset of its own
+        self.assertAlmostEqual(slot["T1A"] - slot["T1B"], 8.0, delta=0.2)
+        self.assertAlmostEqual(start["S2"] - start["S1"], 20.0, delta=1.5)
+
+    def test_four_cfs_units(self):
+        import logger
+        idle = {"filament": "None", "measuring_wheel": 1.0}
+        box = {"T1": idle, "T2": idle, "T3": {"filament": "C", "measuring_wheel": 3.0}, "T4": idle}
+        self.assertEqual(logger.loaded_slot(box), ("T3C", box["T3"]))
+        self.assertEqual(logger.loaded_slot({"T1": idle, "T2": idle, "T3": idle, "T4": idle})[0], None)
+        p = {"change_hidden": {"T1A": 60.0, "T3A": 70.0, "T3B": 72.0, "T4D": 80.0}}
+        self.assertEqual(k2eta.change_seconds(9, p, {"9": "T3C"}), 71.0)  # third unit: its own slots' mean
+        self.assertEqual(k2eta.change_seconds(15, p, {"15": "T4D"}), 80.0)
+        self.assertEqual(k2eta.change_seconds(5, p, {"5": "T2A"}), 70.5)  # unit never measured: all slots
+
+    def test_cfs_slot_names(self):
+        self.assertEqual([k2eta.cfs_slot(v) for v in ("A", "T2C", "None", None, "X")], ["T1A", "T2C", None, None, None])
+
+
+class StartTemperaturesTest(unittest.TestCase):
+    def test_v73_heats_in_the_file(self):
+        lines = [b"START_PRINT_V2 EXTRUDER_TEMP=140 BED_TEMP=70", b"PURGE_CHECK MAX=3", b"M109 S250",
+                 b";LAYER_CHANGE", b"M109 S240", b";LAYER_CHANGE"]
+        self.assertEqual(k2eta.start_temperatures(lines), "250/70")
+        self.assertEqual(k2eta.start_keys(lines), ["M109 PURGE_CHECK START_PRINT_V2 @250/70", "M109 PURGE_CHECK START_PRINT_V2"])
+
+    def test_v72_heats_in_start_print(self):
+        lines = [b"START_PRINT EXTRUDER_TEMP=220 BED_TEMP=55", b";LAYER_CHANGE", b";LAYER_CHANGE"]
+        self.assertEqual(k2eta.start_temperatures(lines), "220/55")
+
+    def test_unknown_temperature_uses_the_sequence(self):
+        lines = [b"START_PRINT_V2 EXTRUDER_TEMP=140 BED_TEMP=60", b"M109 S235", b";LAYER_CHANGE", b";LAYER_CHANGE"]
+        profile = {"base_hidden": 95.0, "start_hidden": {"M109 START_PRINT_V2": 109.0, "M109 START_PRINT_V2 @220/55": 108.0}}
+        self.assertEqual(k2eta.base_hidden(lines, profile), 109.0)
+
+
+class SlicerEstimateTest(unittest.TestCase):
+    def test_name_wins_over_rewritten_header(self):
+        import web
+        header = [b"; estimated printing time (normal mode) = 1h 2m 3s"]
+        self.assertEqual(web.slicer_estimate(header, "prove1.stl_PETG_1h11m59s.gcode"), 4319)
+        self.assertEqual(web.slicer_estimate(header, "my part.gcode"), 3723)
+        self.assertEqual(web.slicer_estimate([], "Cube_PLA_6m12s.gcode"), 372)
 
 
 if __name__ == "__main__":
