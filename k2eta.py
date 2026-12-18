@@ -22,7 +22,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 FROZEN = getattr(sys, "frozen", False)  # the installed k2eta.exe (PyInstaller)
 HERE = Path(sys.executable).parent if FROZEN else Path(__file__).parent
@@ -462,6 +462,7 @@ MIN_PRINTS = 3  # clean prints before a user's own measurements replace the ship
 MIN_SLOT_PRINTS = 2  # prints that start from a slot before it gets its own start offset
 MEASURE_VERSION = 4  # part of the measured.json key: a change to measure() re-measures every log
 MIN_RETRACTION_PRINTS = 5  # the per-retraction fit is noisy on fewer
+MIN_CHANGES = 6  # timed filament changes before the printer's own replace the shipped change times
 
 
 def measured_logs(verbose=True):
@@ -547,7 +548,20 @@ def calibrate(verbose=True):
                   "Until then the shipped calibration is used.")
         return None
     shipped = RESOURCES / "profile.json"
-    base = json.loads(shipped.read_text()) if shipped.exists() else {}
+    profile, by_slot, lead = fit(measured, json.loads(shipped.read_text()) if shipped.exists() else {})
+    PROFILE.write_text(json.dumps(profile, indent=1) + "\n")
+    if verbose:
+        print(json.dumps(profile, indent=1))
+        for slot, v in sorted(by_slot.items()):
+            print(f"change away from slot {slot}: {statistics.mean(v) + lead:.1f} s hidden, spread {max(v) - min(v):.1f}, n={len(v)}")
+        if by_slot:
+            mean = statistics.mean(x for v in by_slot.values() for x in v) + lead
+            print(f"slicer: set machine_load_filament_time + machine_unload_filament_time to {mean:.0f} s in total")
+    return profile
+
+
+def fit(measured, base):
+    """(profile, change windows by slot, lead) from measured logs; base fills what they do not cover."""
     # Body hidden time = per_retraction * retractions + lead * filament changes, least squares.
     # lead is negative: the G-code reader runs about two seconds ahead of the nozzle when a
     # change starts, so each timed change window is that much too long and the body too short.
@@ -574,23 +588,19 @@ def calibrate(verbose=True):
         "start_hidden": {**base.get("start_hidden", {}), **start_hidden},
         "start_slot": {**base.get("start_slot", {}), **start_slot},
         "retraction_hidden": round(per_retraction, 4),
-        "change_hidden": {**base.get("change_hidden", {}),
-                          **{slot: round(statistics.mean(v) + lead, 1) for slot, v in sorted(by_slot.items())}},
+        # The printer's own change times replace the shipped ones as a whole, once there are enough.
+        # Merged, the shipped values would outlive every measurement: they are keyed by filament
+        # number ("0"...), which a log that records slots never writes, and a prediction made before
+        # the print (slot mapping unknown) looks that key up first.
+        "change_hidden": ({slot: round(statistics.mean(v) + lead, 1) for slot, v in sorted(by_slot.items())}
+                          if sum(len(v) for v in by_slot.values()) >= MIN_CHANGES else base.get("change_hidden", {})),
         # ponytail: median, so a printer left heating for half an hour does not move it. Preparation
         # depends on how cold the bed and nozzle start; model it on start temperature once there are
         # enough logs from both cold and hot starts.
         "prep": round(statistics.median(prep), 1) if prep else base.get("prep"),
         "prints": len(measured),
     }
-    PROFILE.write_text(json.dumps(profile, indent=1) + "\n")
-    if verbose:
-        print(json.dumps(profile, indent=1))
-        for slot, v in sorted(by_slot.items()):
-            print(f"change away from slot {slot}: {statistics.mean(v) + lead:.1f} s hidden, spread {max(v) - min(v):.1f}, n={len(v)}")
-        if by_slot:
-            mean = statistics.mean(x for v in by_slot.values() for x in v) + lead
-            print(f"slicer: set machine_load_filament_time + machine_unload_filament_time to {mean:.0f} s in total")
-    return profile
+    return profile, by_slot, lead
 
 
 def hidden_time(lines, profile, slot_map=None):

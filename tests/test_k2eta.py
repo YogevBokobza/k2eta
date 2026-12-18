@@ -306,6 +306,20 @@ class SlotTest(unittest.TestCase):
         self.assertEqual(k2eta.change_seconds(15, p, {"15": "T4D"}), 80.0)
         self.assertEqual(k2eta.change_seconds(5, p, {"5": "T2A"}), 70.5)  # unit never measured: all slots
 
+    def test_own_change_times_replace_the_shipped_ones(self):
+        shipped = {"change_hidden": {"0": 60.7, "1": 67.9, "T1A": 63.4}, "retraction_hidden": 0.03}
+
+        def log(by_slot):
+            return {"by_slot": by_slot, "changes": sum(len(v) for v in by_slot.values()), "retractions": 0,
+                    "body": 0.0, "ends": 100.0, "prep": 150.0, "start": "S", "start_keys": ["S"], "start_slot": None}
+
+        few = [log({"T1B": [50.0]}), log({"T1B": [50.0]}), log({})]
+        self.assertEqual(k2eta.fit(few, shipped)[0]["change_hidden"], shipped["change_hidden"])  # 2 changes: too few
+        enough = [log({"T1B": [50.0, 50.0], "T1C": [54.0]}), log({"T1B": [50.0], "T1C": [54.0, 54.0]}), log({})]
+        hidden = k2eta.fit(enough, shipped)[0]["change_hidden"]
+        self.assertEqual(hidden, {"T1B": 50.0, "T1C": 54.0})
+        self.assertEqual(k2eta.change_seconds(0, {"change_hidden": hidden}), 52.0)  # before a print: own slots' mean
+
     def test_cfs_slot_names(self):
         self.assertEqual([k2eta.cfs_slot(v) for v in ("A", "T2C", "None", None, "X")], ["T1A", "T2C", None, None, None])
 
