@@ -1,9 +1,8 @@
-# k2eta: development notes (updated 2026-12-06)
+# k2eta: development notes (updated 2026-12-18)
 
 How the model was built and checked, what each part does, and what is still open. Users want
 the [README](../README.md); this is for contributors and for anyone checking the numbers.
-k2eta grew inside the author's 3dPrintAI repository (its k2tune experiment log, rounds 36–66,
-holds the print-quality side of the same test prints) and moved here on 2026-10-07.
+k2eta started in another of the author's repositories and moved here on 2026-10-07.
 
 ## Goals
 
@@ -58,7 +57,7 @@ holds the print-quality side of the same test prints) and moved here on 2026-10-
     slot and keep the filament number (`"0"`). Prediction (`change_seconds()`): the physical slot
     when the mapping is known, else the filament-number value, else the mean of the same CFS unit,
     else the mean of all; a second CFS unit gets its own values once it has been measured.
-- Current values are in `profile.json` (39 prints, recalibrated 2026-11-24).
+- Current values are in `profile.json` (51 prints, recalibrated 2026-12-06).
 
 ## Evidence so far
 
@@ -71,7 +70,7 @@ holds the print-quality side of the same test prints) and moved here on 2026-10-
 | Band box, 60 x 60 x 12 mm, rectilinear infill | 1657 s | 1651.5 s | +0.33% (passed) |
 | Band box, cubic infill | 1629 s | 1626.3 s | +0.17% (passed) |
 | Band box, cubic, 5 top + 4 bottom layers, spool T1C | 1723 s | 1722.8 s | +0.01% (passed) |
-| Band box, rectilinear (`HQ Tuned [k2tune 3]`), cold start | 1656 s | 1651.4 s | +0.28% (passed) |
+| Band box, rectilinear, a tuned process preset, cold start | 1656 s | 1651.4 s | +0.28% (passed) |
 | 3-colour tower, 12 changes (slots A, C, D), new model | 2324 s | 2328.2 s | −0.18% (passed) |
 | Band box with a slicer `PAUSE` at layer 26, 2 min wait | 1655 s (pause excluded) | 1846.9 s total; 1660.8 s without the 186 s pause window | −0.35% (passed on the clean part) |
 | Band box, rectilinear, sent through `watch` (printer file carries k2eta's M73) | 1655 s | 1651.0 s | +0.24% (passed) |
@@ -204,14 +203,14 @@ multi-colour pass on a model never used for calibration (12 changes, −0.18%).
 4. Roughly every third filament change takes about 7 s longer; cause unknown, it is the
    remaining spread per change.
 5. Web page: sliced 3MF input, thumbnail for dropped files, a "could run until" range for
-   CFS retries, starting the logger from the page. The English page, file drop and mobile
-   layout were not tested in a browser.
-6. Only PLA and only Windows were exercised.
+   CFS retries, starting the logger from the page. File drop and the mobile layout were not
+   tested in a browser.
+6. Only PLA and PETG were printed, and the app ran only on Windows.
 7. Orca's pressure-advance patterns (`pa_wide`, `pa_fine`, `pa_fine2`, 4 layers) come out about
    3% short with `start_hidden`: the whole pattern sits after the last `;LAYER_CHANGE`, so its
    many `SET_PRESSURE_ADVANCE` lines land in "start and end" time. Test prints, not a priority.
 8. `cube_35` (one layer, 2026-10-12, first print after a printer reboot): total minus
-   print_duration was 193 s instead of about 80; the model was 16% short. Unexplained. `measure`
+   print_duration was 193 s instead of about 80; the model is 13% short. Unexplained. `measure`
    skips one-layer prints, as they have no body to split off.
 9. Packaging: the exe is not code-signed, so Windows SmartScreen warns on the first run. Only
    Creality Print's temp folder is watched; OrcaSlicer and Bambu Studio "send" paths are not.
@@ -223,8 +222,6 @@ multi-colour pass on a model never used for calibration (12 changes, −0.18%).
 
 - Binary STL with zero normals and round coordinates is read as ASCII by Creality Print
   ("The file does not contain any geometry data"); `write_stl` writes real normals.
-- A second agent session committed k2tune work onto the `k2eta` branch while it was checked
-  out in this shared folder. Check `git branch --show-current` before committing.
 - 2026-10-08: two `watch` processes ran at once (two "watching" lines at once in `k2eta.log`).
   Each one rewrote the slice, and the other one saw that as a new change. The result was a
   rewrite every 1.4 s for hours (25,951 for the temperature tower). Sends of those slices hung
