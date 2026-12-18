@@ -57,6 +57,10 @@ k2eta started in another of the author's repositories and moved here on 2026-10-
     slot and keep the filament number (`"0"`). Prediction (`change_seconds()`): the physical slot
     when the mapping is known, else the filament-number value, else the mean of the same CFS unit,
     else the mean of all; a second CFS unit gets its own values once it has been measured.
+    Before a print the mapping is never known, so the filament-number value is used. Calibration
+    therefore replaces the shipped change times as a whole once a printer has 6 timed changes
+    of its own (`MIN_CHANGES`). Up to 1.0.0 it merged them, and since newer logs only write
+    physical slots, every printer kept this one's filament-number values before each print.
 - Current values are in `profile.json` (51 prints, recalibrated 2026-12-06).
 
 ## Evidence so far
